@@ -385,6 +385,17 @@ class FeeFormFlowTests(unittest.TestCase):
         self.assertEqual(ruten.not_before, 12000.0)
 
     @patch("fee.OTPRelayClient", FakeOTPClient)
+    def test_payfee_normalizes_card_month_without_leading_zero(self):
+        # 露天 crd_dlm 的 option value 沒有前導零，"04" 與 "4" 都應選到 "4"
+        for configured in ("04", "4"):
+            with self.subTest(configured=configured):
+                ruten = self.make_ruten()
+                ruten.config["JCB"]["card_dlm"] = configured
+                self.assertEqual(ruten.payfee(), "paid")
+                selected = dict((locator[1], value) for locator, value in ruten.selected)
+                self.assertEqual(selected['//select[@id="crd_dlm"]'], "4")
+
+    @patch("fee.OTPRelayClient", FakeOTPClient)
     def test_payfee_leaves_readonly_zipcode_to_page(self):
         ruten = self.make_ruten()
 
