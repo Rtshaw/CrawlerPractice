@@ -777,7 +777,8 @@ class Ruten:
 
         self._select_by_value_with_diagnostics(
             (By.XPATH, '//select[@id="crd_dlm"]'),
-            self.config[self.card_type]["card_dlm"],
+            # 露天月份選項沒有前導零，"04" 需轉成 "4"
+            str(int(self.config[self.card_type]["card_dlm"])),
             "信用卡到期月份",
         )
         self._select_by_value_with_diagnostics(
