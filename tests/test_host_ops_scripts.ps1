@@ -17,6 +17,8 @@ try {
 
     $installDir = Join-Path $scratch "ops"
     $out = & (Join-Path $hostOps "install_disk_monitor.ps1") -PythonPath $pythonPath -InstallDir $installDir -TaskName "HostDiskMonitor-WhatIfTest" -WhatIf 6>&1 | Out-String
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    Assert-True ($out.Contains("user $identity")) "installer principal uses the current Windows identity"
     Assert-True ($out -match "every 10 min") "installer preview shows 10 minute interval"
     Assert-True (-not (Test-Path $installDir)) "WhatIf copies nothing"
     Assert-True (-not (Get-ScheduledTask -TaskName "HostDiskMonitor-WhatIfTest" -ErrorAction SilentlyContinue)) "WhatIf registers nothing"
