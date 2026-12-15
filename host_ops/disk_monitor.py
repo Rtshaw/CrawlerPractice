@@ -36,8 +36,9 @@ def load_state(path: str) -> Dict[str, Any]:
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
-        if data.get("level") in _RANK:
-            return {"level": data["level"], "last_notified": data.get("last_notified")}
+        level, notified = data.get("level"), data.get("last_notified")
+        if isinstance(level, str) and level in _RANK and (notified is None or isinstance(notified, str)):
+            return {"level": level, "last_notified": notified}
     except (OSError, ValueError, AttributeError):
         pass
     return {"level": "ok", "last_notified": None}
@@ -76,6 +77,8 @@ def decide(state: Dict[str, Any], level: str, today: str) -> Optional[str]:
         return "recovery" if previous != "ok" else None
     if previous == "ok" or _RANK[level] > _RANK[previous]:
         return "alert"
+    if _RANK[level] < _RANK[previous]:
+        return None
     return "reminder" if state["last_notified"] != today else None
 
 

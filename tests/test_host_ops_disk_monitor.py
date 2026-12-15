@@ -130,6 +130,27 @@ class DiskMonitorTest(unittest.TestCase):
         self.h.free_gb = 15
         self.assertEqual(self.h.run(), "alert")
 
+    def test_downgrade_on_new_day_is_silent_then_reminds_later(self):
+        self.h.free_gb = 5
+        self.h.run()
+        self.h.now = datetime(2026, 12, 17, 9, 0, tzinfo=dm.TAIPEI)
+        self.h.free_gb = 15
+        self.assertEqual(self.h.run(), "none")
+        self.assertEqual(len(self.h.sent), 1)
+        self.assertEqual(self.h.state(), {"level": "warning", "last_notified": "2026-12-16"})
+        self.h.now += timedelta(minutes=10)
+        self.assertEqual(self.h.run(), "reminder")
+        self.assertEqual(len(self.h.sent), 2)
+
+    def test_wrong_typed_state_defaults_to_ok(self):
+        os.makedirs(os.path.dirname(self.h.state_path))
+        self.h.free_gb = 15
+        for content in ('{"level": []}', '{"level": 5}', '{"level": {}}', '[1]', '{"level": "warning", "last_notified": 3}'):
+            with open(self.h.state_path, "w") as handle:
+                handle.write(content)
+            self.assertEqual(dm.load_state(self.h.state_path), {"level": "ok", "last_notified": None}, content)
+            self.assertEqual(self.h.run(), "alert", content)
+
     def test_message_has_no_secret_fields(self):
         self.h.free_gb = 5
         self.h.run()
