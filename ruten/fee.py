@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
 
 import undetected_chromedriver as uc
 from selenium import webdriver
@@ -161,46 +161,65 @@ def _normalize_identifiers(values: Iterable[Any]) -> FrozenSet[str]:
     return frozenset(normalized)
 
 
-_URL_PATTERN = re.compile(r"https?://[^\s'\"<>)]+")
+_URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)\b\s*[:=].*")
-_AUTH_PATTERN = re.compile(r"(?i)\b(authorization\s*[:=]\s*)?bearer\s+[\w.~+/=-]+|\bauthorization\s*[:=]\s*\S+")
+_AUTH_LINE = re.compile(r"(?i)\bauthorization\b.*")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]+")
 _SECRET_KV = re.compile(
-    r"(?i)\b([\w-]*(?:cookie|token|session|secret|passw\w*|sid|apikey|api_key|auth)[\w-]*)"
-    r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+    r"(?i)([\w-]*(?:cookie|token|session|secret|passw\w*|sid|apikey|api_key|auth)[\w-]*)"
+    r"(['\"]?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&}]+)"
 )
-_OTP_PATTERN = re.compile(r"(?i)(otp|code|驗證碼)(\D{0,6})\d{6,8}\b")
+_OTP_PATTERN = re.compile(r"(?i)(otp|code|驗證碼)([^\d\n]{0,20})\d{6,8}(?!\d)")
 _LONG_DIGITS = re.compile(r"(?:\d[ -]?){12,}")
-_MAX_LINE = 300
-
-
-def _strip_url(match: "re.Match[str]") -> str:
-    try:
-        parts = urlparse(match.group(0))
-        return urlunparse((parts.scheme, parts.netloc, parts.path, "", "", ""))
-    except Exception:
-        return "[URL]"
-
-
-def sanitize_text(text: str) -> str:
-    try:
-        text = _URL_PATTERN.sub(_strip_url, text)
-        text = _COOKIE_LINE.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
-        text = _AUTH_PATTERN.sub("Authorization=[REDACTED]", text)
-        text = _SECRET_KV.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
-        text = _OTP_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
-        text = _LONG_DIGITS.sub("[REDACTED]", text)
-        return "\n".join(line[:_MAX_LINE] for line in text.splitlines())
-    except Exception:
-        return "[unsanitizable]"
+_MAX_MESSAGE = 200
 
 
 def sanitize_url(url: Any) -> str:
     try:
-        if not url:
+        parts = urlparse(str(url).strip())
+        if parts.scheme not in ("http", "https") or not parts.hostname:
             return "unknown"
-        return _URL_PATTERN.sub(_strip_url, str(url)) if _URL_PATTERN.match(str(url)) else "unknown"
+        return f"{parts.scheme}://{parts.hostname}{parts.path}"
     except Exception:
         return "unknown"
+
+
+def sanitize_text(text: str) -> str:
+    text = _URL_PATTERN.sub(lambda m: sanitize_url(m.group(0)).replace("unknown", "[URL]"), text)
+    text = _COOKIE_LINE.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
+    text = _AUTH_LINE.sub("authorization=[REDACTED]", text)
+    text = _BEARER.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
+    text = _SECRET_KV.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    text = _OTP_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    text = _LONG_DIGITS.sub("[REDACTED]", text)
+    return text[:_MAX_MESSAGE]
+
+
+def _safe_message(exc: BaseException) -> str:
+    try:
+        return sanitize_text(str(exc))
+    except Exception:
+        return exc.__class__.__name__
+
+
+def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
+    try:
+        stage = getattr(ruten, "stage", None) or "browser_start"
+        try:
+            url = sanitize_url(ruten.driver.current_url) if ruten is not None else "unknown"
+        except Exception:
+            url = "unknown"
+        print(
+            f"PAYMENT_FAILURE stage={stage} exc={exc.__class__.__name__} url={url}",
+            file=sys.stderr,
+        )
+        frames = [
+            f"  {os.path.basename(frame.filename)}:{frame.lineno} in {frame.name}"
+            for frame in traceback.extract_tb(exc.__traceback__)
+        ]
+        print("\n".join(["Traceback (frames only):"] + frames + [exc.__class__.__name__]), file=sys.stderr)
+    except Exception:
+        pass
 
 
 def _runtime_info_line(chrome_major: Optional[int]) -> str:

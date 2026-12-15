@@ -39,6 +39,24 @@ class SanitizerTests(unittest.TestCase):
                           "431195001234567", "123456", "654321", "998877"):
             self.assertNotIn(forbidden, out)
 
+    def test_hardened_synthetic_cases(self):
+        cases = {
+            "https://user:pw@h.example:8443/a?x=1#f": "pw",
+            "see (https://h.example/a)b?token=LEAK) end": "LEAK",
+            "{'cookie': 'COOKIEVAL', \"token\": \"TOKENVAL\"}": "VAL",
+            "Authorization: Basic dXNlcjpwYXNz": "dXNlcjpwYXNz",
+            "received OTP value: 123456": "123456",
+            "驗證碼 is 112233": "112233",
+        }
+        for text, leaked in cases.items():
+            out = fee.sanitize_text(text)
+            self.assertNotIn(leaked, out, text)
+
+    def test_message_capped_and_userinfo_dropped(self):
+        self.assertLessEqual(len(fee.sanitize_text("x" * 1000)), 200)
+        self.assertEqual(fee.sanitize_url("https://u:p@h.example:8/a/b?q#f"), "https://h.example/a/b")
+        self.assertEqual(fee.sanitize_url("ftp://h.example/a"), "unknown")
+
     def test_sanitize_url_falls_back(self):
         self.assertEqual(fee.sanitize_url(None), "unknown")
         self.assertEqual(fee.sanitize_url("about:blank"), "unknown")
@@ -62,6 +80,9 @@ class PaymentFailureLineTests(unittest.TestCase):
             "PAYMENT_FAILURE stage=payfee exc=ValueError url=https://point.ruten.com.tw/account/fee.php\n", text
         )
         self.assertNotIn("SECRET", text)
+        self.assertNotIn("boom", text)
+        self.assertIn("test_failure_alert.py", text)
+        self.assertNotIn("raise ValueError", text)
 
     def test_url_lookup_failure_does_not_raise(self):
         class Driver:
@@ -183,6 +204,49 @@ class NotifyOutcomeTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.call("failed", sender=boom)
         self.assertIn("RuntimeError", out.getvalue())
+
+    def test_concurrent_successes_send_one_recovery(self):
+        self.call("failed")
+
+        def racing_sender(text):
+            self.sent.append(text)
+            self.call("paid")
+            return True
+
+        self.sent.clear()
+        self.call("paid", sender=racing_sender)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(self.failing())
+
+    def test_new_failure_during_recovery_is_not_overwritten(self):
+        self.call("failed")
+
+        def sender(text):
+            self.call("failed")
+            return True
+
+        self.call("paid", sender=sender)
+        self.assertTrue(self.failing())
+
+    def test_state_write_error_does_not_cancel_failure_send(self):
+        with unittest.mock.patch("failure_alert._set_failing", side_effect=PermissionError("denied")):
+            self.call("failed")
+            self.call("failed")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_broken_stdout_in_error_handler_is_swallowed(self):
+        class Broken:
+            def write(self, _):
+                raise BrokenPipeError()
+
+            def flush(self):
+                raise BrokenPipeError()
+
+        def boom(text):
+            raise RuntimeError("net")
+
+        with contextlib.redirect_stdout(Broken()):
+            self.call("failed", sender=boom)
 
     def test_corrupt_state_is_not_failing(self):
         self.state_dir.mkdir(parents=True)

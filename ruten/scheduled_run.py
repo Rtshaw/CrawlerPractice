@@ -112,13 +112,20 @@ def _report(status: str, log_path: Path) -> None:
     print(f"RUTEN_OUTCOME status={status} log={log_path}", flush=True)
 
 
+class SlotBusy(Exception):
+    """worker.lock was busy, so no claim was attempted and the slot may be polled again."""
+
+
 def _alert(status: str, log_path: Path, mode: str, slot: Optional[str], state_dir: Path) -> None:
     try:
         from failure_alert import notify_outcome
 
         notify_outcome(status, log_path, mode, slot=slot, state_dir=state_dir)
     except Exception as exc:
-        print(f"[alert] unavailable: {exc.__class__.__name__}", flush=True)
+        try:
+            print(f"[alert] unavailable: {exc.__class__.__name__}", flush=True)
+        except Exception:
+            pass
 
 
 def _write_guard_status(state_dir: Path, now: dt.datetime, status: str) -> None:
@@ -142,19 +149,21 @@ def run_guarded(
     slots: Iterable[str] = DEFAULT_SLOTS,
     dry_run: bool = False,
     runner: Optional[Callable[[], int]] = None,
+    raise_on_overlap: bool = False,
 ) -> int:
     timestamp = _taipei_datetime(now or dt.datetime.now(tz=TAIPEI))
     slot = select_due_slot(timestamp, slots)
     if slot is None:
         _write_guard_status(state_dir, timestamp, "skipped_not_due")
         return 0
+    alert_args = None
     try:
         with ProcessLock(state_dir / "worker.lock"):
             if not claim_slot(state_dir, slot):
                 _write_guard_status(state_dir, timestamp, f"skipped_already_claimed slot={slot:%Y-%m-%d/%H:%M}")
                 return 0
             selected_runner = _dry_run if dry_run else runner
-            return run_scheduled(
+            result, alert_args = _run_scheduled(
                 selected_runner,
                 project_dir=state_dir.parent,
                 lock_path=state_dir / "payment.lock",
@@ -163,8 +172,15 @@ def run_guarded(
                 slot_label=f"{slot:%Y-%m-%d %H:%M}",
             )
     except RuntimeError:
+        if raise_on_overlap:
+            raise SlotBusy()
         _write_guard_status(state_dir, timestamp, f"skipped_overlap slot={slot:%Y-%m-%d/%H:%M}")
         return 0
+    if alert_args:
+        _alert(*alert_args)
+    return result
+
+
 def run_scheduled(
     runner: Optional[Callable[[], int]] = None,
     *,
@@ -175,6 +191,30 @@ def run_scheduled(
     alert_mode: Optional[str] = None,
     slot_label: Optional[str] = None,
 ) -> int:
+    result, alert_args = _run_scheduled(
+        runner,
+        project_dir=project_dir,
+        lock_path=lock_path,
+        now=now,
+        mode=mode,
+        alert_mode=alert_mode,
+        slot_label=slot_label,
+    )
+    if alert_args:
+        _alert(*alert_args)
+    return result
+
+
+def _run_scheduled(
+    runner: Optional[Callable[[], int]] = None,
+    *,
+    project_dir: Path = PROJECT_DIR,
+    lock_path: Optional[Path] = None,
+    now: Optional[dt.datetime] = None,
+    mode: str = "scheduled",
+    alert_mode: Optional[str] = None,
+    slot_label: Optional[str] = None,
+) -> Tuple[int, Optional[tuple]]:
     timestamp = now or dt.datetime.now()
     log_dir = project_dir / "logs" / timestamp.strftime("%Y%m%d")
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -187,7 +227,7 @@ def run_scheduled(
         with log_path.open("a", encoding="utf-8") as log_file:
             print(f"[{dt.datetime.now().isoformat()}] skipped: {exc}", file=log_file)
         _report("skipped_overlap", log_path)
-        return MANUAL_EXIT_CODES["skipped_overlap"] if mode == "manual" else 0
+        return (MANUAL_EXIT_CODES["skipped_overlap"] if mode == "manual" else 0), None
 
     result = 1
     try:
@@ -211,8 +251,8 @@ def run_scheduled(
         process_lock.__exit__(None, None, None)
     status = _outcome(log_path, result)
     _report(status, log_path)
-    _alert(status, log_path, alert_mode or mode, slot_label, lock_path.parent)
-    return MANUAL_EXIT_CODES.get(status, 1) if mode == "manual" else result
+    code = MANUAL_EXIT_CODES.get(status, 1) if mode == "manual" else result
+    return code, (status, log_path, alert_mode or mode, slot_label, lock_path.parent)
 
 
 # Manual-only exit codes so Task Scheduler "Last Run Result" shows the outcome.
@@ -243,6 +283,7 @@ def run_loop(
 ) -> None:
     """Poll for due slots; call the guarded runner once per slot so claims stay the only payment gate."""
     last_slot = None
+    busy_logged_for = None
     print(f"[{now_fn().isoformat()}] loop started poll={poll_seconds}s", flush=True)
     while not should_stop():
         now = now_fn()
@@ -250,7 +291,12 @@ def run_loop(
         if slot is not None and slot != last_slot:
             last_slot = slot
             try:
-                guarded(state_dir=state_dir, now=now)
+                guarded(state_dir=state_dir, now=now, raise_on_overlap=True)
+            except SlotBusy:
+                last_slot = None
+                if busy_logged_for != slot:
+                    busy_logged_for = slot
+                    print(f"[{now.isoformat()}] loop slot busy, will re-check slot={slot:%Y-%m-%d/%H:%M}", flush=True)
             except Exception as exc:  # keep polling; the next slot must still get its chance
                 print(f"[{now.isoformat()}] loop slot failed: {exc.__class__.__name__}", file=sys.stderr, flush=True)
         sleep_fn(poll_seconds)

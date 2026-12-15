@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
+import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
@@ -34,7 +37,34 @@ def _is_failing(state_path: Path) -> bool:
 
 def _set_failing(state_path: Path, failing: bool) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps({"failing": failing}), encoding="utf-8")
+    temp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+    temp_path.write_text(json.dumps({"failing": failing}), encoding="utf-8")
+    os.replace(temp_path, state_path)
+
+
+@contextlib.contextmanager
+def _state_lock(state_dir: Path, wait_seconds: float = 2.0):
+    lock = None
+    try:
+        from scheduled_run import ProcessLock
+
+        deadline = time.monotonic() + wait_seconds
+        while lock is None:
+            candidate = ProcessLock(Path(state_dir) / "alert_state.lock")
+            try:
+                candidate.__enter__()
+                lock = candidate
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+    except Exception:
+        lock = None
+    try:
+        yield
+    finally:
+        if lock is not None:
+            lock.__exit__(None, None, None)
 
 
 def _failure_details(log_path: Path) -> tuple:
@@ -71,9 +101,6 @@ def notify_outcome(
         if status not in ("failed", "paid", "no_fee"):
             return
         state_path = Path(state_dir) / STATE_FILE
-        failing = _is_failing(state_path)
-        if status != "failed" and not failing:
-            return
         send = sender or _default_sender
         if status == "failed":
             stage, exc_name = _failure_details(Path(log_path))
@@ -81,11 +108,30 @@ def notify_outcome(
                 "Ruten payment FAILED", status, log_path, mode, slot, now_fn(),
                 (f"stage: {stage}", f"exception: {exc_name}"),
             )
-            _set_failing(state_path, True)
+            with _state_lock(state_dir):
+                try:
+                    _set_failing(state_path, True)
+                except Exception:
+                    pass
             send(text)
             return
+        with _state_lock(state_dir):
+            if not _is_failing(state_path):
+                return
+            try:
+                _set_failing(state_path, False)
+            except Exception:
+                return
         text = _build_message("Ruten payment recovered", status, log_path, mode, slot, now_fn())
-        if send(text):
-            _set_failing(state_path, False)
+        delivered = False
+        try:
+            delivered = bool(send(text))
+        finally:
+            if not delivered:
+                with _state_lock(state_dir):
+                    _set_failing(state_path, True)
     except Exception as exc:
-        print(f"[alert] notify skipped: {exc.__class__.__name__}", flush=True)
+        try:
+            print(f"[alert] notify skipped: {exc.__class__.__name__}", flush=True)
+        except Exception:
+            pass

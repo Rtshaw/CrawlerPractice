@@ -24,6 +24,10 @@ if ($MaxRestartDelaySeconds -lt $RestartDelaySeconds) {
     throw "MaxRestartDelaySeconds must be >= RestartDelaySeconds."
 }
 
+if ($RuntimePath -and -not $WorkerScript) {
+    throw "RuntimePath is only allowed together with WorkerScript; the real worker always uses <project>\runtime\state."
+}
+
 $project = (Resolve-Path -LiteralPath $ProjectPath).Path
 $python = (Resolve-Path -LiteralPath $PythonPath).Path
 $worker = if ($WorkerScript) { (Resolve-Path -LiteralPath $WorkerScript).Path } else { Join-Path $project "scheduled_run.py" }

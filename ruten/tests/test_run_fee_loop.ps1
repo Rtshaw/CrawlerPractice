@@ -73,6 +73,11 @@ try {
         Assert-True ($r.ExitCode -eq 0) "no enabled old task: loop is allowed"
     }
 
+    # 5. A custom RuntimePath may never redirect the real worker (claims and payment.lock live in runtime\state).
+    $r = Invoke-Loop @("-SkipOldTaskCheck", "-EnvFile", $envFile, "-MaxRestarts", "1")
+    Assert-True ($r.ExitCode -ne 0) "RuntimePath without WorkerScript is rejected"
+    Assert-True ($r.Output -match "only allowed together with WorkerScript") "rejection explains why"
+
     Write-Host "LOOP_SUPERVISOR_TESTS_OK"
 } finally {
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
