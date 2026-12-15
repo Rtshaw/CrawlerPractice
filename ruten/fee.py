@@ -217,6 +217,13 @@ def _runtime_info_line(chrome_major: Optional[int]) -> str:
     )
 
 
+def _safe_message(exc: BaseException) -> str:
+    try:
+        return sanitize_text(str(exc))
+    except Exception:
+        return exc.__class__.__name__
+
+
 def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
     try:
         stage = getattr(ruten, "stage", None) or "browser_start"
@@ -914,7 +921,7 @@ def run() -> int:
         return 0
     except Exception as exc:
         failed = True
-        print(f"[ERROR] 繳費流程失敗: {exc}", file=sys.stderr)
+        print(f"[ERROR] 繳費流程失敗: {_safe_message(exc)}", file=sys.stderr)
         _report_payment_failure(ruten, exc)
         return 1
     finally:

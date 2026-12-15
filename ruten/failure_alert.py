@@ -18,7 +18,8 @@ _SAFE_TOKEN = re.compile(r"[^\w.-]")
 
 
 def _default_sender(text: str) -> bool:
-    sys.path.insert(0, str(PROJECT_DIR.parent))
+    if str(PROJECT_DIR.parent) not in sys.path:
+        sys.path.insert(0, str(PROJECT_DIR.parent))
     from host_ops.telegram_notify import send_message
 
     return send_message(text)
@@ -80,8 +81,8 @@ def notify_outcome(
                 "Ruten payment FAILED", status, log_path, mode, slot, now_fn(),
                 (f"stage: {stage}", f"exception: {exc_name}"),
             )
-            if send(text):
-                _set_failing(state_path, True)
+            _set_failing(state_path, True)
+            send(text)
             return
         text = _build_message("Ruten payment recovered", status, log_path, mode, slot, now_fn())
         if send(text):

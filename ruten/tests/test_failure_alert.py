@@ -84,6 +84,17 @@ class PaymentFailureLineTests(unittest.TestCase):
         self.assertIn("[ERROR]", text)
         self.assertIn("PAYMENT_FAILURE stage=browser_start exc=RuntimeError url=unknown", text)
 
+    def test_error_line_is_sanitized(self):
+        message = "bad https://x.example/p?token=ABC card 4311950012345678"
+        err = io.StringIO()
+        with unittest.mock.patch.object(fee, "Ruten", side_effect=RuntimeError(message)), \
+                contextlib.redirect_stderr(err):
+            fee.run()
+        error_line = [l for l in err.getvalue().splitlines() if l.startswith("[ERROR]")][0]
+        self.assertIn("https://x.example/p", error_line)
+        self.assertNotIn("ABC", error_line)
+        self.assertNotIn("4311950012345678", error_line)
+
     def test_runtime_line_never_raises(self):
         self.assertTrue(fee._runtime_info_line(None).endswith("chrome=unknown"))
         self.assertIn("chrome=126", fee._runtime_info_line(126))
@@ -150,9 +161,12 @@ class NotifyOutcomeTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertTrue(self.failing())
 
-    def test_failed_send_does_not_change_state(self):
+    def test_failed_send_still_marks_failing_so_recovery_is_sent(self):
         self.call("failed", sender=lambda text: False)
-        self.assertIsNone(self.failing())
+        self.assertTrue(self.failing())
+        self.call("paid")
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("recovered", self.sent[0])
 
     def test_failed_recovery_send_retries_later(self):
         self.call("failed")
@@ -188,7 +202,7 @@ class NotifyOutcomeTests(unittest.TestCase):
         self.addCleanup(sys.path.remove, str(failure_alert.PROJECT_DIR.parent))
         with unittest.mock.patch("host_ops.telegram_notify.load_credentials", return_value=None):
             notify_outcome("failed", self.log, "manual", state_dir=self.state_dir, now_fn=lambda: NOW)
-        self.assertIsNone(self.failing())
+        self.assertTrue(self.failing())
 
 
 if __name__ == "__main__":
