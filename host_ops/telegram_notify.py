@@ -48,8 +48,9 @@ def send_message(
     opener: Callable[..., Any] = urllib.request.urlopen,
 ) -> bool:
     try:
-        creds = creds or load_credentials()
-        if not creds:
+        if creds is None:
+            creds = load_credentials()
+        if not creds or not creds.get("token") or not creds.get("chat_id"):
             return False
         fields = {
             "chat_id": creds["chat_id"],
