@@ -9,7 +9,7 @@ function Assert-True {
 }
 
 try {
-    foreach ($name in "install_disk_monitor.ps1", "setup_telegram_secret.ps1") {
+    foreach ($name in "install_disk_monitor.ps1", "setup_telegram_secret.ps1", "import_telegram_credentials.ps1") {
         $errors = $null
         [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $hostOps $name), [ref]$null, [ref]$errors) | Out-Null
         Assert-True ($errors.Count -eq 0) "$name parses"
@@ -32,7 +32,79 @@ try {
     [System.IO.File]::WriteAllText($existing, "KEEP")
     & (Join-Path $hostOps "setup_telegram_secret.ps1") -SecretDir $secretDir | Out-Null
     Assert-True ([System.IO.File]::ReadAllText($existing) -eq "KEEP") "existing telegram.env is not overwritten"
+    $import = Join-Path $hostOps "import_telegram_credentials.ps1"
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $fakeValues = "FAKE-TOKEN-123", "FAKE-CHAT-456", "FAKE-THREAD-789", "FAKE-OTHER-000"
+    function Invoke-Import {
+        param([string]$Source, [string]$Dir, [switch]$WhatIfMode)
+        $failure = ""
+        $extra = @{}
+        if ($WhatIfMode) { $extra["WhatIf"] = $true }
+        try {
+            $text = & $import -SourceEnvFile $Source -SecretDir $Dir -ServiceAccount $identity @extra *>&1 | Out-String
+        } catch {
+            $failure = $_.Exception.Message
+            $text = ""
+        }
+        return @{ Output = $text; Failure = $failure }
+    }
+    function Assert-NoFakeValues {
+        param($Result, [string]$Label)
+        foreach ($fake in $fakeValues) {
+            Assert-True (-not ($Result.Output + $Result.Failure).Contains($fake)) "$Label leaks $fake"
+        }
+    }
+
+    $source = Join-Path $scratch "deploy.env"
+    New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+    $sourceText = ([string][char]0xFEFF) + "# comment`nOTHER_KEY=FAKE-OTHER-000`nTG_BOT_TOKEN = `"FAKE-TOKEN-123`"`n#TG_CHAT_ID=nope`n  TG_CHAT_ID='FAKE-CHAT-456'  `nTG_THREAD_ID=FAKE-THREAD-789`n"
+    [System.IO.File]::WriteAllText($source, $sourceText, (New-Object System.Text.UTF8Encoding($true)))
+    $sourceHash = (Get-FileHash $source).Hash
+
+    $dirOne = Join-Path $scratch "import1"
+    $whatIfResult = Invoke-Import $source $dirOne -WhatIfMode
+    Assert-True (-not (Test-Path $dirOne)) "import WhatIf writes nothing"
+    Assert-True ($whatIfResult.Output -match "TG_BOT_TOKEN: present") "WhatIf reports presence"
+    Assert-NoFakeValues $whatIfResult "WhatIf"
+
+    $ok = Invoke-Import $source $dirOne
+    Assert-True ($ok.Failure -eq "") "import succeeds: $($ok.Failure)"
+    $copied = Get-Content (Join-Path $dirOne "telegram.env")
+    Assert-True (($copied -join "|") -eq "TG_BOT_TOKEN=FAKE-TOKEN-123|TG_CHAT_ID=FAKE-CHAT-456|TG_THREAD_ID=FAKE-THREAD-789") "only the three keys copied with clean values"
+    Assert-True ($ok.Output -match "TG_THREAD_ID: present") "status lines printed"
+    Assert-NoFakeValues $ok "import output"
+    Assert-True ((Get-FileHash $source).Hash -eq $sourceHash) "source file untouched"
+    $acl = (& icacls.exe (Join-Path $dirOne "telegram.env")) -join "`n"
+    Assert-True ($acl -match "SYSTEM:\(F\)" -and $acl -match "Administrators:\(F\)") "ACL grants SYSTEM and Administrators full control"
+    Assert-True ($acl -notmatch "Users:") "ACL has no inherited Users entry"
+
+    $again = Invoke-Import $source $dirOne
+    Assert-True ($again.Failure -match "already exists") "refuses when destination exists"
+    Assert-NoFakeValues $again "existing-destination refusal"
+
+    $noToken = Join-Path $scratch "no-token.env"
+    [System.IO.File]::WriteAllText($noToken, "TG_CHAT_ID=FAKE-CHAT-456`nTG_BOT_TOKEN=`n")
+    $dirTwo = Join-Path $scratch "import2"
+    $refused = Invoke-Import $noToken $dirTwo
+    Assert-True ($refused.Failure -match "must both be present") "refuses when token missing"
+    Assert-True (-not (Test-Path (Join-Path $dirTwo "telegram.env"))) "nothing created when token missing"
+    Assert-NoFakeValues $refused "missing-token refusal"
+
+    $missing = Invoke-Import (Join-Path $scratch "absent.env") $dirTwo
+    Assert-True ($missing.Failure -match "does not exist") "refuses when source missing"
+
+    $noThread = Join-Path $scratch "no-thread.env"
+    [System.IO.File]::WriteAllText($noThread, "TG_BOT_TOKEN=FAKE-TOKEN-123`nTG_CHAT_ID=FAKE-CHAT-456`n")
+    $dirThree = Join-Path $scratch "import3"
+    $optional = Invoke-Import $noThread $dirThree
+    Assert-True ($optional.Failure -eq "" -and $optional.Output -match "TG_THREAD_ID: absent") "thread id optional"
+    Assert-True ((Get-Content (Join-Path $dirThree "telegram.env")).Count -eq 2) "no thread line written"
     Write-Host "OK"
 } finally {
-    if (Test-Path $scratch) { Remove-Item -Recurse -Force $scratch }
+    if (Test-Path $scratch) {
+        Get-ChildItem $scratch -Recurse -Filter telegram.env -ErrorAction SilentlyContinue | ForEach-Object {
+            & icacls.exe $_.FullName /grant:r "$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name):F" | Out-Null
+        }
+        Remove-Item -Recurse -Force $scratch
+    }
 }
