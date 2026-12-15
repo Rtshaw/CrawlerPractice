@@ -160,7 +160,7 @@ Get-ScheduledTask -TaskName RutenFeePayment
 Start-ScheduledTask -TaskName RutenFeePayment
 ```
 
-Windows 常駐 loop（取代 Task Scheduler 觸發；`scheduled_run.py --loop` 每 30 秒檢查是否到 01:35、02:00、02:14、02:31、02:40 時段，每個時段只呼叫一次 `run_guarded`，claim、lock 與 `RUTEN_OUTCOME` 規則不變）。`scripts\run_fee_loop.ps1` 是 supervisor：啟動前檢查舊工作已停用、每個登入 session 只允許一個 supervisor、worker 結束後以 30 秒起倍增（上限 600 秒）退避重啟；只注入 `.env` 中的 `OTP_SERVER_URL` 與 `OTP_CONSUMER_TOKEN`，不記錄其值。`--loop` 不可與 `--manual`、`--dry-run` 併用。
+Windows 常駐 loop（取代 Task Scheduler 觸發；`scheduled_run.py --loop` 每 30 秒檢查是否到 01:35、02:00、02:14、02:31、02:40 時段，每個時段只呼叫一次 `run_guarded`，claim、lock 與 `RUTEN_OUTCOME` 規則不變）。`scripts\run_fee_loop.ps1` 是 supervisor：啟動前檢查舊工作已停用、每個登入 session 只允許一個 supervisor、worker 結束後以 30 秒起倍增（上限 600 秒）退避重啟；只注入 `.env` 中的 `OTP_SERVER_URL` 與 `OTP_CONSUMER_TOKEN`，不記錄其值。`--loop` 不可與 `--manual`、`--dry-run` 併用。電腦必須保持喚醒（睡眠會讓 loop 停止）並維持登入（鎖定螢幕可以）。手動繳費 `python scheduled_run.py --manual` 仍可使用，並與 loop 共用 `payment.lock`，不會重複扣款。
 
 ```powershell
 # 1. 先停用舊排程
