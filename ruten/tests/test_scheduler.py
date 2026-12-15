@@ -4,10 +4,22 @@ import os
 import datetime as dt
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from scheduled_run import ProcessLock, claim_slot, main, run_guarded, run_loop, run_scheduled, select_due_slot
+
+
+import scheduled_run
+
+REAL_ALERT = scheduled_run._alert
+
+
+def setUpModule():
+    patcher = unittest.mock.patch("scheduled_run._alert")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class SchedulerTests(unittest.TestCase):
@@ -140,6 +152,23 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(len(logs), 1)
             self.assertIn("DRY_RUN_OK", logs[0].read_text(encoding="utf-8"))
 
+
+class AlertIsolationTests(unittest.TestCase):
+    def test_raising_notifier_does_not_change_exit_code(self):
+        with tempfile.TemporaryDirectory() as temp, unittest.mock.patch(
+            "scheduled_run._alert", REAL_ALERT
+        ), unittest.mock.patch(
+            "failure_alert.notify_outcome", side_effect=RuntimeError("boom")
+        ) as notify:
+            result = run_scheduled(
+                lambda: 1,
+                project_dir=Path(temp),
+                lock_path=Path(temp) / "state" / "payment.lock",
+                now=dt.datetime(2026, 8, 30, 2, 3, 4),
+            )
+        self.assertEqual(result, 1)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[0], "failed")
 
 if __name__ == "__main__":
     unittest.main()

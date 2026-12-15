@@ -1,0 +1,195 @@
+import contextlib
+import datetime as dt
+import io
+import json
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+import failure_alert
+import fee
+from failure_alert import notify_outcome
+
+NOW = dt.datetime(2026, 12, 16, 2, 0, 0, tzinfo=failure_alert.TAIPEI)
+SECRET_LOG_LINES = (
+    "PAYMENT_FAILURE stage=payfee exc=TimeoutException url=https://point.ruten.com.tw/account/fee.php\n"
+    "Cookie: login=SECRETCOOKIE\n"
+)
+
+
+class SanitizerTests(unittest.TestCase):
+    def test_url_query_and_fragment_stripped(self):
+        out = fee.sanitize_text("at https://a.example.com/p/x?token=ABC&id=9#frag done")
+        self.assertIn("https://a.example.com/p/x", out)
+        self.assertNotIn("ABC", out)
+        self.assertNotIn("frag", out)
+
+    def test_secrets_redacted(self):
+        text = (
+            "Authorization: Bearer abc.def.ghi\n"
+            "Cookie: login=SECRETCOOKIE; sid=zzz\n"
+            "access_token=TOKENVALUE session_id: SESS1\n"
+            "card 4311 9500 1234 5678 and 431195001234567\n"
+            "otp is 123456 code=654321 驗證碼：998877"
+        )
+        out = fee.sanitize_text(text)
+        for forbidden in ("abc.def.ghi", "SECRETCOOKIE", "zzz", "TOKENVALUE", "SESS1", "5678",
+                          "431195001234567", "123456", "654321", "998877"):
+            self.assertNotIn(forbidden, out)
+
+    def test_sanitize_url_falls_back(self):
+        self.assertEqual(fee.sanitize_url(None), "unknown")
+        self.assertEqual(fee.sanitize_url("about:blank"), "unknown")
+        self.assertEqual(fee.sanitize_url("https://h.example/a?x=1"), "https://h.example/a")
+
+
+class PaymentFailureLineTests(unittest.TestCase):
+    def test_failure_line_and_sanitized_traceback(self):
+        class Driver:
+            current_url = "https://point.ruten.com.tw/account/fee.php?token=SECRET#x"
+
+        stub = type("Stub", (), {"stage": "payfee", "driver": Driver()})()
+        try:
+            raise ValueError("boom token=SECRET")
+        except ValueError as exc:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                fee._report_payment_failure(stub, exc)
+        text = err.getvalue()
+        self.assertIn(
+            "PAYMENT_FAILURE stage=payfee exc=ValueError url=https://point.ruten.com.tw/account/fee.php\n", text
+        )
+        self.assertNotIn("SECRET", text)
+
+    def test_url_lookup_failure_does_not_raise(self):
+        class Driver:
+            @property
+            def current_url(self):
+                raise RuntimeError("dead")
+
+        stub = type("Stub", (), {"stage": "restore_session", "driver": Driver()})()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            fee._report_payment_failure(stub, KeyError("k"))
+        self.assertIn("stage=restore_session exc=KeyError url=unknown", err.getvalue())
+
+    def test_run_prints_failure_without_browser(self):
+        err = io.StringIO()
+        with unittest.mock.patch.object(fee, "Ruten", side_effect=RuntimeError("no chrome")), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(fee.run(), 1)
+        text = err.getvalue()
+        self.assertIn("[ERROR]", text)
+        self.assertIn("PAYMENT_FAILURE stage=browser_start exc=RuntimeError url=unknown", text)
+
+    def test_runtime_line_never_raises(self):
+        self.assertTrue(fee._runtime_info_line(None).endswith("chrome=unknown"))
+        self.assertIn("chrome=126", fee._runtime_info_line(126))
+
+
+class NotifyOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state_dir = Path(tmp.name) / "state"
+        self.log = Path(tmp.name) / "logs" / "20261216" / "020000.log"
+        self.log.parent.mkdir(parents=True)
+        self.log.write_text(SECRET_LOG_LINES, encoding="utf-8")
+        self.sent = []
+
+    def call(self, status, sender=None, **kw):
+        notify_outcome(status, self.log, "guarded", slot="2026-12-16 02:00", state_dir=self.state_dir,
+                       sender=sender or self.ok, now_fn=lambda: NOW, **kw)
+
+    def ok(self, text):
+        self.sent.append(text)
+        return True
+
+    def failing(self):
+        path = self.state_dir / "alert_state.json"
+        return json.loads(path.read_text())["failing"] if path.exists() else None
+
+    def test_failed_always_sends_and_message_is_safe(self):
+        self.call("failed")
+        self.call("failed")
+        self.assertEqual(len(self.sent), 2)
+        text = self.sent[0]
+        for expected in ("2026-12-16 02:00:00 (Taipei)", "mode: guarded", "slot: 2026-12-16 02:00",
+                         "stage: payfee", "exception: TimeoutException", "20261216\\020000.log"):
+            self.assertIn(expected, text)
+        for forbidden in ("SECRETCOOKIE", "Cookie", "?", "http", str(self.log.parent.parent.parent)):
+            self.assertNotIn(forbidden, text)
+        self.assertTrue(self.failing())
+
+    def test_missing_failure_line_falls_back_to_unknown(self):
+        self.log.write_text("nothing", encoding="utf-8")
+        self.call("failed")
+        self.assertIn("stage: unknown", self.sent[0])
+        self.assertIn("exception: unknown", self.sent[0])
+
+    def test_recovery_sent_once(self):
+        self.call("failed")
+        self.call("paid")
+        self.call("paid")
+        self.call("no_fee")
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("recovered", self.sent[1])
+        self.assertFalse(self.failing())
+
+    def test_no_recovery_without_prior_failure(self):
+        self.call("paid")
+        self.call("no_fee")
+        self.assertEqual(self.sent, [])
+
+    def test_other_statuses_send_nothing_and_keep_state(self):
+        self.call("failed")
+        for status in ("paid_unconfirmed", "completed_unverified", "dry_run", "skipped_overlap"):
+            self.call(status)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.failing())
+
+    def test_failed_send_does_not_change_state(self):
+        self.call("failed", sender=lambda text: False)
+        self.assertIsNone(self.failing())
+
+    def test_failed_recovery_send_retries_later(self):
+        self.call("failed")
+        self.call("paid", sender=lambda text: False)
+        self.assertTrue(self.failing())
+        self.call("no_fee")
+        self.assertFalse(self.failing())
+
+    def test_sender_raising_is_swallowed(self):
+        def boom(text):
+            raise RuntimeError("net")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.call("failed", sender=boom)
+        self.assertIn("RuntimeError", out.getvalue())
+
+    def test_corrupt_state_is_not_failing(self):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "alert_state.json").write_text("{not json", encoding="utf-8")
+        self.call("paid")
+        self.assertEqual(self.sent, [])
+
+    def test_missing_host_ops_degrades(self):
+        out = io.StringIO()
+        with unittest.mock.patch.dict(sys.modules, {"host_ops": None, "host_ops.telegram_notify": None}), \
+                contextlib.redirect_stdout(out):
+            notify_outcome("failed", self.log, "manual", state_dir=self.state_dir, now_fn=lambda: NOW)
+        self.assertIn("[alert]", out.getvalue())
+
+    def test_missing_credentials_degrade(self):
+        sys.path.insert(0, str(failure_alert.PROJECT_DIR.parent))
+        self.addCleanup(sys.path.remove, str(failure_alert.PROJECT_DIR.parent))
+        with unittest.mock.patch("host_ops.telegram_notify.load_credentials", return_value=None):
+            notify_outcome("failed", self.log, "manual", state_dir=self.state_dir, now_fn=lambda: NOW)
+        self.assertIsNone(self.failing())
+
+
+if __name__ == "__main__":
+    unittest.main()

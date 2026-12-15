@@ -112,6 +112,15 @@ def _report(status: str, log_path: Path) -> None:
     print(f"RUTEN_OUTCOME status={status} log={log_path}", flush=True)
 
 
+def _alert(status: str, log_path: Path, mode: str, slot: Optional[str], state_dir: Path) -> None:
+    try:
+        from failure_alert import notify_outcome
+
+        notify_outcome(status, log_path, mode, slot=slot, state_dir=state_dir)
+    except Exception as exc:
+        print(f"[alert] unavailable: {exc.__class__.__name__}", flush=True)
+
+
 def _write_guard_status(state_dir: Path, now: dt.datetime, status: str) -> None:
     log_dir = state_dir.parent / "logs" / now.strftime("%Y%m%d")
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -150,6 +159,8 @@ def run_guarded(
                 project_dir=state_dir.parent,
                 lock_path=state_dir / "payment.lock",
                 now=timestamp,
+                alert_mode="guarded",
+                slot_label=f"{slot:%Y-%m-%d %H:%M}",
             )
     except RuntimeError:
         _write_guard_status(state_dir, timestamp, f"skipped_overlap slot={slot:%Y-%m-%d/%H:%M}")
@@ -161,6 +172,8 @@ def run_scheduled(
     lock_path: Optional[Path] = None,
     now: Optional[dt.datetime] = None,
     mode: str = "scheduled",
+    alert_mode: Optional[str] = None,
+    slot_label: Optional[str] = None,
 ) -> int:
     timestamp = now or dt.datetime.now()
     log_dir = project_dir / "logs" / timestamp.strftime("%Y%m%d")
@@ -198,6 +211,7 @@ def run_scheduled(
         process_lock.__exit__(None, None, None)
     status = _outcome(log_path, result)
     _report(status, log_path)
+    _alert(status, log_path, alert_mode or mode, slot_label, lock_path.parent)
     return MANUAL_EXIT_CODES.get(status, 1) if mode == "manual" else result
 
 
