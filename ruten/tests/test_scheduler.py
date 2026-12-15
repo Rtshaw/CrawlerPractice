@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from scheduled_run import ProcessLock, claim_slot, run_guarded, run_scheduled, select_due_slot
+from scheduled_run import ProcessLock, claim_slot, main, run_guarded, run_loop, run_scheduled, select_due_slot
 
 
 class SchedulerTests(unittest.TestCase):
@@ -216,3 +216,79 @@ class ManualModeTests(unittest.TestCase):
             finally:
                 del os.environ["OTP_CONSUMER_TOKEN"]
             self.assertNotIn("s3cret-token", out)
+
+
+class LoopTests(unittest.TestCase):
+    TZ = ZoneInfo("Asia/Taipei")
+
+    def _drive(self, times, guarded):
+        """Run run_loop over a scripted clock; one sleep per timestamp, then stop."""
+        clock = iter(times)
+        state = {"now": None, "left": len(times) - 1}  # first timestamp is the startup banner
+
+        def now_fn():
+            state["now"] = next(clock)
+            return state["now"]
+
+        def sleep_fn(_):
+            state["left"] -= 1
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            run_loop(
+                Path("unused"),
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+                guarded=guarded,
+                should_stop=lambda: state["left"] <= 0,
+            )
+
+    def _at(self, h, m, s=0, day=25):
+        return dt.datetime(2026, 11, day, h, m, s, tzinfo=self.TZ)
+
+    def test_calls_guarded_once_per_slot_not_every_poll(self):
+        calls = []
+        self._drive(
+            [self._at(1, 0), self._at(2, 0, 5), self._at(2, 0, 35), self._at(2, 1, 5)],
+            lambda **kw: calls.append(kw["now"]) or 0,
+        )
+        self.assertEqual(len(calls), 1)
+
+    def test_not_due_never_calls_guarded(self):
+        calls = []
+        self._drive([self._at(12, 0), self._at(12, 0, 30), self._at(12, 1)], lambda **kw: calls.append(1) or 0)
+        self.assertEqual(calls, [])
+
+    def test_each_new_slot_gets_its_own_call(self):
+        calls = []
+        self._drive(
+            [self._at(1, 0), self._at(2, 0, 5), self._at(2, 14, 5), self._at(2, 14, 35)],
+            lambda **kw: calls.append(kw["now"]) or 0,
+        )
+        self.assertEqual(len(calls), 2)
+
+    def test_guarded_exception_does_not_stop_loop_or_retry_same_slot(self):
+        calls = []
+
+        def boom(**kw):
+            calls.append(1)
+            raise RuntimeError("boom")
+
+        self._drive([self._at(1, 0), self._at(2, 0, 5), self._at(2, 0, 35), self._at(2, 14, 5)], lambda **kw: boom(**kw))
+        self.assertEqual(len(calls), 2)  # 02:00 failed once (no retry), 02:14 still attempted
+
+    def test_real_guarded_second_poll_after_restart_is_blocked_by_claim(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp) / "state"
+            slot = self._at(2, 0)
+            self.assertTrue(claim_slot(state, slot))  # e.g. the pre-restart loop already paid this slot
+            ran = []
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = run_guarded(state_dir=state, now=self._at(2, 2), runner=lambda: ran.append(1) or 0)
+            self.assertEqual(code, 0)
+            self.assertEqual(ran, [])
+
+    def test_loop_flag_rejects_manual_and_dry_run(self):
+        for extra in ("--manual", "--dry-run"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                main(["--loop", extra])
+            self.assertEqual(ctx.exception.code, 2)

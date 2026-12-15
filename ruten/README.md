@@ -160,6 +160,19 @@ Get-ScheduledTask -TaskName RutenFeePayment
 Start-ScheduledTask -TaskName RutenFeePayment
 ```
 
+Windows 常駐 loop（取代 Task Scheduler 觸發；`scheduled_run.py --loop` 每 30 秒檢查是否到 01:35、02:00、02:14、02:31、02:40 時段，每個時段只呼叫一次 `run_guarded`，claim、lock 與 `RUTEN_OUTCOME` 規則不變）。`scripts\run_fee_loop.ps1` 是 supervisor：啟動前檢查舊工作已停用、每個登入 session 只允許一個 supervisor、worker 結束後以 30 秒起倍增（上限 600 秒）退避重啟；只注入 `.env` 中的 `OTP_SERVER_URL` 與 `OTP_CONSUMER_TOKEN`，不記錄其值。`--loop` 不可與 `--manual`、`--dry-run` 併用。
+
+```powershell
+# 1. 先停用舊排程
+Disable-ScheduledTask -TaskName RutenFeeHostWorker
+# 2a. 手動前景執行
+powershell -ExecutionPolicy Bypass -File .\scripts\run_fee_loop.ps1 -PythonPath "C:\path\to\python.exe"
+# 2b. 或安裝登入後自動啟動的 Startup 捷徑（移除加 -Remove）
+powershell -ExecutionPolicy Bypass -File .\scripts\install_loop_startup.ps1 -PythonPath "C:\path\to\python.exe"
+```
+
+supervisor 日誌位於 `runtime\logs\loop-supervisor\`。
+
 Linux cron：
 
 ```sh
@@ -175,6 +188,7 @@ crontab -l
 
 ```powershell
 python -m unittest discover -s tests -v
+powershell -ExecutionPolicy Bypass -File .\tests\test_run_fee_loop.ps1
 python -m py_compile fee.py main.py otp_client.py scheduled_run.py sms.py
 ```
 

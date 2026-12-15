@@ -8,6 +8,7 @@ import datetime as dt
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional, TextIO, Tuple
 from zoneinfo import ZoneInfo
@@ -217,6 +218,30 @@ def _outcome(log_path: Path, result: int) -> str:
     return found[-1] if found else "completed_unverified"
 
 
+def run_loop(
+    state_dir: Path,
+    *,
+    poll_seconds: float = 30,
+    now_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(tz=TAIPEI),
+    sleep_fn: Callable[[float], None] = time.sleep,
+    guarded: Callable[..., int] = run_guarded,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> None:
+    """Poll for due slots; call the guarded runner once per slot so claims stay the only payment gate."""
+    last_slot = None
+    print(f"[{now_fn().isoformat()}] loop started poll={poll_seconds}s", flush=True)
+    while not should_stop():
+        now = now_fn()
+        slot = select_due_slot(now)
+        if slot is not None and slot != last_slot:
+            last_slot = slot
+            try:
+                guarded(state_dir=state_dir, now=now)
+            except Exception as exc:  # keep polling; the next slot must still get its chance
+                print(f"[{now.isoformat()}] loop slot failed: {exc.__class__.__name__}", file=sys.stderr, flush=True)
+        sleep_fn(poll_seconds)
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run the Ruten fee worker safely")
     parser.add_argument("--guarded", action="store_true", help="enforce the production slot gate")
@@ -225,10 +250,23 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         action="store_true",
         help="run now, skipping the slot gate; keeps the payment lock and fee.py protections",
     )
+    parser.add_argument(
+        "--loop",
+        action="store_true",
+        help="stay running and pay in each due slot (guarded: claims and locks still apply)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="never import or execute the payment runner")
     parser.add_argument("--state-dir", type=Path, default=PROJECT_DIR / "runtime" / "state")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    if args.loop:
+        if args.manual or args.dry_run:
+            parser.error("--loop cannot be combined with --manual or --dry-run (dry-run would burn the slot claim)")
+        try:
+            run_loop(args.state_dir)
+        except KeyboardInterrupt:
+            pass
+        return 0
     if args.manual:
         result = run_scheduled(
             _dry_run if args.dry_run else None,
