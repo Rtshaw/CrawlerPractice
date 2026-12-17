@@ -19,9 +19,22 @@ if ($sid -notmatch '^S-1-5-21-\d+-\d+-\d+-\d+$') { throw "Cannot resolve Service
 if ($PSCmdlet.ShouldProcess($envFile, "Create template with restricted ACL")) {
     New-Item -ItemType Directory -Force -Path $SecretDir | Out-Null
     $template = "TG_BOT_TOKEN=", "TG_CHAT_ID=", "# TG_THREAD_ID="
-    [System.IO.File]::WriteAllLines($envFile, $template)
+    try {
+        $stream = New-Object System.IO.FileStream($envFile, [System.IO.FileMode]::CreateNew)
+    } catch {
+        if (-not (Test-Path -LiteralPath $envFile)) { throw }
+        Write-Host "telegram.env already exists; left untouched."
+        return
+    }
+    try {
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes(($template -join "`r`n") + "`r`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+    } finally {
+        $stream.Dispose()
+    }
     foreach ($target in @($SecretDir, $envFile)) {
-        & icacls.exe $target /inheritance:r /grant:r "*${sid}:(OI)(CI)R" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        $inherit = if ($target -eq $SecretDir) { "(OI)(CI)" } else { "" }
+        & icacls.exe $target /inheritance:r /grant:r "*${sid}:${inherit}R" "*S-1-5-18:${inherit}F" "*S-1-5-32-544:${inherit}F" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "icacls failed for $target" }
     }
     Write-Host "Created template $envFile; fill in the values manually."

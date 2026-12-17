@@ -8,6 +8,19 @@ function Assert-True {
     if (-not $Condition) { throw "Assertion failed: $Message" }
 }
 
+function Assert-RestrictedAcl {
+    param([string]$Path, [string]$UserSid)
+    $acl = Get-Acl -LiteralPath $Path
+    Assert-True $acl.AreAccessRulesProtected "$Path blocks inheritance"
+    $actual = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {
+        "$($_.IdentityReference.Value)|$($_.AccessControlType)|$([int]$_.FileSystemRights)"
+    } | Sort-Object)
+    $read = [int][System.Security.AccessControl.FileSystemRights]"Read, Synchronize"
+    $full = [int][System.Security.AccessControl.FileSystemRights]::FullControl
+    $expected = @("$UserSid|Allow|$read", "S-1-5-18|Allow|$full", "S-1-5-32-544|Allow|$full" | Sort-Object)
+    Assert-True (($actual -join ";") -eq ($expected -join ";")) "$Path ACL is '$($actual -join ';')', expected '$($expected -join ';')'"
+}
+
 try {
     foreach ($name in "install_disk_monitor.ps1", "setup_telegram_secret.ps1", "import_telegram_credentials.ps1") {
         $errors = $null
@@ -74,9 +87,12 @@ try {
     Assert-True ($ok.Output -match "TG_THREAD_ID: present") "status lines printed"
     Assert-NoFakeValues $ok "import output"
     Assert-True ((Get-FileHash $source).Hash -eq $sourceHash) "source file untouched"
-    $acl = (& icacls.exe (Join-Path $dirOne "telegram.env")) -join "`n"
-    Assert-True ($acl -match "SYSTEM:\(F\)" -and $acl -match "Administrators:\(F\)") "ACL grants SYSTEM and Administrators full control"
-    Assert-True ($acl -notmatch "Users:") "ACL has no inherited Users entry"
+    $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Assert-RestrictedAcl (Join-Path $dirOne "telegram.env") $userSid
+    $setupDir = Join-Path $scratch "setup-real"
+    & (Join-Path $hostOps "setup_telegram_secret.ps1") -SecretDir $setupDir -ServiceAccount $identity 6>&1 | Out-Null
+    Assert-RestrictedAcl $setupDir $userSid
+    Assert-RestrictedAcl (Join-Path $setupDir "telegram.env") $userSid
 
     $again = Invoke-Import $source $dirOne
     Assert-True ($again.Failure -match "already exists") "refuses when destination exists"
@@ -102,10 +118,14 @@ try {
 
     & {
         $calls = New-Object System.Collections.ArrayList
-        $mock = @{ Sid = "S-1-5-21-1-2-3-1001" }
+        $mock = @{ Sid = "S-1-5-21-1-2-3-1001"; Race = "" }
         function Get-LocalUser {
             [CmdletBinding()]
             param([string]$Name)
+            if ($mock.Race) {
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mock.Race) | Out-Null
+                [System.IO.File]::WriteAllText($mock.Race, "OTHER-PROCESS")
+            }
             if (-not $mock.Sid) { throw "User $Name was not found." }
             [pscustomobject]@{ Name = $Name; SID = [pscustomobject]@{ Value = $mock.Sid } }
         }
@@ -122,7 +142,12 @@ try {
             $calls.Clear()
             $mock.Sid = "S-1-5-21-1-2-3-1001"
             & $runners[$kind] (Join-Path $scratch "sid-$kind")
-            Assert-True ($calls.Count -gt 0) "$kind calls icacls"
+            if ($kind -eq "import") {
+                Assert-True ($calls.Count -eq 0) "import applies the DACL at creation, not afterwards"
+                Assert-RestrictedAcl (Join-Path $scratch "sid-import\telegram.env") $mock.Sid
+            } else {
+                Assert-True ($calls.Count -gt 0) "setup calls icacls"
+            }
             foreach ($call in $calls) {
                 Assert-True ($call.Contains("*S-1-5-21-1-2-3-1001:")) "$kind grants the resolved user SID: $call"
                 Assert-True ($call.Contains("*S-1-5-18:")) "$kind grants SYSTEM by SID: $call"
@@ -130,6 +155,12 @@ try {
                 Assert-True ($call -notmatch "(^|\s)(casey|SYSTEM|Administrators):") "$kind uses no bare account name: $call"
                 Assert-True ($call -notmatch "S-1-5-21-1-2-3:") "$kind never grants the machine SID: $call"
             }
+            $calls.Clear()
+            $mock.Race = Join-Path $scratch "race-$kind\telegram.env"
+            try { & $runners[$kind] (Join-Path $scratch "race-$kind") } catch {}
+            Assert-True ((Test-Path $mock.Race) -and [System.IO.File]::ReadAllText($mock.Race) -eq "OTHER-PROCESS") "$kind preserves a telegram.env created after the precheck"
+            Assert-True ($calls.Count -eq 0) "$kind runs no icacls against another process's file"
+            $mock.Race = ""
             foreach ($bad in "", "S-1-5-21-1-2-3", "S-1-5-32-544") {
                 $calls.Clear()
                 $mock.Sid = $bad
@@ -145,6 +176,8 @@ try {
     Write-Host "OK"
 } finally {
     if (Test-Path $scratch) {
+        $realSetupDir = Join-Path $scratch "setup-real"
+        if (Test-Path $realSetupDir) { & icacls.exe $realSetupDir /grant:r "*$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value):(OI)(CI)F" | Out-Null }
         Get-ChildItem $scratch -Recurse -Filter telegram.env -ErrorAction SilentlyContinue | ForEach-Object {
             & icacls.exe $_.FullName /grant:r "$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name):F" | Out-Null
         }

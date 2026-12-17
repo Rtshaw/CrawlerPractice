@@ -43,10 +43,20 @@ if (-not $PSCmdlet.ShouldProcess($destination, "Create restricted telegram.env f
 
 New-Item -ItemType Directory -Force -Path $SecretDir | Out-Null
 $stream = $null
+$created = $false
 try {
-    $stream = New-Object System.IO.FileStream($destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-    & icacls.exe $destination /inheritance:r /grant:r "*${sid}:R" "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to apply ACL to telegram.env." }
+    $security = New-Object System.Security.AccessControl.FileSecurity
+    $security.SetSecurityDescriptorSddlForm("D:P(A;;FR;;;$sid)(A;;FA;;;SY)(A;;FA;;;BA)", [System.Security.AccessControl.AccessControlSections]::Access)
+    $mode = [System.IO.FileMode]::CreateNew
+    $rights = [System.Security.AccessControl.FileSystemRights]::Write
+    $share = [System.IO.FileShare]::None
+    $options = [System.IO.FileOptions]::None
+    $stream = if ($PSVersionTable.PSEdition -eq "Core") {
+        [System.IO.FileSystemAclExtensions]::Create((New-Object System.IO.FileInfo $destination), $mode, $rights, $share, 4096, $options, $security)
+    } else {
+        New-Object System.IO.FileStream($destination, $mode, $rights, $share, 4096, $options, $security)
+    }
+    $created = $true
     $content = ($keys | Where-Object { $found.ContainsKey($_) } | ForEach-Object { "$_=$($found[$_])" }) -join "`n"
     $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($content + "`n")
     $stream.Write($bytes, 0, $bytes.Length)
@@ -54,6 +64,7 @@ try {
     $stream = $null
 } catch {
     if ($stream) { $stream.Dispose() }
+    if (-not $created) { throw "Import failed; telegram.env was not created by this run and was left untouched." }
     Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
     throw "Import failed; partial telegram.env removed."
 }
