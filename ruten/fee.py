@@ -195,18 +195,23 @@ def sanitize_text(text: str) -> str:
     return text[:_MAX_MESSAGE]
 
 
-def _safe_message(exc: BaseException) -> str:
-    try:
-        return sanitize_text(str(exc))
-    except Exception:
-        return exc.__class__.__name__
+_KNOWN_URL_PATHS = frozenset({"/", urlparse(FEE_CENTER_URL).path})
+
+
+def _diagnostic_url(url: Any) -> str:
+    base = sanitize_url(url)
+    if base == "unknown":
+        return base
+    parts = urlparse(base)
+    path = parts.path if parts.path in _KNOWN_URL_PATHS else ""
+    return f"{parts.scheme}://{parts.hostname}{path}"
 
 
 def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
     try:
         stage = getattr(ruten, "stage", None) or "browser_start"
         try:
-            url = sanitize_url(ruten.driver.current_url) if ruten is not None else "unknown"
+            url = _diagnostic_url(ruten.driver.current_url) if ruten is not None else "unknown"
         except Exception:
             url = "unknown"
         print(
@@ -234,30 +239,6 @@ def _runtime_info_line(chrome_major: Optional[int]) -> str:
         f"undetected_chromedriver={version('undetected_chromedriver')} "
         f"chrome={chrome_major if chrome_major else 'unknown'}"
     )
-
-
-def _safe_message(exc: BaseException) -> str:
-    try:
-        return sanitize_text(str(exc))
-    except Exception:
-        return exc.__class__.__name__
-
-
-def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
-    try:
-        stage = getattr(ruten, "stage", None) or "browser_start"
-        try:
-            url = sanitize_url(ruten.driver.current_url) if ruten is not None else "unknown"
-        except Exception:
-            url = "unknown"
-        print(
-            f"PAYMENT_FAILURE stage={stage} exc={exc.__class__.__name__} url={url}",
-            file=sys.stderr,
-        )
-        trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        print(sanitize_text(trace), file=sys.stderr)
-    except Exception:
-        pass
 
 
 class Ruten:
@@ -940,7 +921,7 @@ def run() -> int:
         return 0
     except Exception as exc:
         failed = True
-        print(f"[ERROR] 繳費流程失敗: {_safe_message(exc)}", file=sys.stderr)
+        print(f"[ERROR] 繳費流程失敗: {exc.__class__.__name__}", file=sys.stderr)
         _report_payment_failure(ruten, exc)
         return 1
     finally:

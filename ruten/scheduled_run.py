@@ -156,26 +156,28 @@ def run_guarded(
     if slot is None:
         _write_guard_status(state_dir, timestamp, "skipped_not_due")
         return 0
-    alert_args = None
+    worker_lock = ProcessLock(state_dir / "worker.lock")
     try:
-        with ProcessLock(state_dir / "worker.lock"):
-            if not claim_slot(state_dir, slot):
-                _write_guard_status(state_dir, timestamp, f"skipped_already_claimed slot={slot:%Y-%m-%d/%H:%M}")
-                return 0
-            selected_runner = _dry_run if dry_run else runner
-            result, alert_args = _run_scheduled(
-                selected_runner,
-                project_dir=state_dir.parent,
-                lock_path=state_dir / "payment.lock",
-                now=timestamp,
-                alert_mode="guarded",
-                slot_label=f"{slot:%Y-%m-%d %H:%M}",
-            )
+        worker_lock.__enter__()
     except RuntimeError:
         if raise_on_overlap:
             raise SlotBusy()
         _write_guard_status(state_dir, timestamp, f"skipped_overlap slot={slot:%Y-%m-%d/%H:%M}")
         return 0
+    try:
+        if not claim_slot(state_dir, slot):
+            _write_guard_status(state_dir, timestamp, f"skipped_already_claimed slot={slot:%Y-%m-%d/%H:%M}")
+            return 0
+        result, alert_args = _run_scheduled(
+            _dry_run if dry_run else runner,
+            project_dir=state_dir.parent,
+            lock_path=state_dir / "payment.lock",
+            now=timestamp,
+            alert_mode="guarded",
+            slot_label=f"{slot:%Y-%m-%d %H:%M}",
+        )
+    finally:
+        worker_lock.__exit__(None, None, None)
     if alert_args:
         _alert(*alert_args)
     return result

@@ -61,7 +61,7 @@ def _state_lock(state_dir: Path, wait_seconds: float = 2.0):
     except Exception:
         lock = None
     try:
-        yield
+        yield lock is not None
     finally:
         if lock is not None:
             lock.__exit__(None, None, None)
@@ -108,28 +108,19 @@ def notify_outcome(
                 "Ruten payment FAILED", status, log_path, mode, slot, now_fn(),
                 (f"stage: {stage}", f"exception: {exc_name}"),
             )
-            with _state_lock(state_dir):
-                try:
+            try:
+                # Must outlast the 20s sender timeout, or an in-flight recovery clears this failure.
+                with _state_lock(state_dir, wait_seconds=25.0):
                     _set_failing(state_path, True)
-                except Exception:
-                    pass
+            except Exception:
+                pass
             send(text)
             return
-        with _state_lock(state_dir):
-            if not _is_failing(state_path):
+        with _state_lock(state_dir) as locked:
+            if not locked or not _is_failing(state_path):
                 return
-            try:
+            if send(_build_message("Ruten payment recovered", status, log_path, mode, slot, now_fn())):
                 _set_failing(state_path, False)
-            except Exception:
-                return
-        text = _build_message("Ruten payment recovered", status, log_path, mode, slot, now_fn())
-        delivered = False
-        try:
-            delivered = bool(send(text))
-        finally:
-            if not delivered:
-                with _state_lock(state_dir):
-                    _set_failing(state_path, True)
     except Exception as exc:
         try:
             print(f"[alert] notify skipped: {exc.__class__.__name__}", flush=True)

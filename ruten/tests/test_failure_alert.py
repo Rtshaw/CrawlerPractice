@@ -4,6 +4,8 @@ import io
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -105,16 +107,43 @@ class PaymentFailureLineTests(unittest.TestCase):
         self.assertIn("[ERROR]", text)
         self.assertIn("PAYMENT_FAILURE stage=browser_start exc=RuntimeError url=unknown", text)
 
-    def test_error_line_is_sanitized(self):
-        message = "bad https://x.example/p?token=ABC card 4311950012345678"
-        err = io.StringIO()
-        with unittest.mock.patch.object(fee, "Ruten", side_effect=RuntimeError(message)), \
-                contextlib.redirect_stderr(err):
-            fee.run()
-        error_line = [l for l in err.getvalue().splitlines() if l.startswith("[ERROR]")][0]
-        self.assertIn("https://x.example/p", error_line)
-        self.assertNotIn("ABC", error_line)
-        self.assertNotIn("4311950012345678", error_line)
+    def _run_capturing(self, ruten):
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(fee, "Ruten", return_value=ruten), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(fee.run(), 1)
+        return out.getvalue() + err.getvalue()
+
+    def test_run_output_has_no_exception_message_or_unknown_url_path(self):
+        ruten = unittest.mock.Mock(stage="complete_3ds", keep_browser_on_error=False)
+        ruten.driver.current_url = "https://acs.example/callback/PATHTOKEN?x=1"
+        ruten.main.side_effect = RuntimeError(
+            "Gateway response contained verification value 482931 at https://acs.example/callback/PATHTOKEN"
+        )
+        text = self._run_capturing(ruten)
+        self.assertIn("PAYMENT_FAILURE stage=complete_3ds exc=RuntimeError url=https://acs.example\n", text)
+        self.assertIn("[ERROR]", text)
+        for forbidden in ("482931", "PATHTOKEN", "/callback", "Gateway"):
+            self.assertNotIn(forbidden, text)
+
+    def test_known_route_path_is_kept(self):
+        self.assertEqual(fee._diagnostic_url(fee.FEE_CENTER_URL + "?t=1"), fee.FEE_CENTER_URL)
+        self.assertEqual(fee._diagnostic_url("about:blank"), "unknown")
+
+    def test_payfee_timeout_is_locatable(self):
+        ruten = fee.Ruten.__new__(fee.Ruten)
+        ruten.keep_browser_on_error = False
+        ruten.config_path = ruten.cookies_path = "unused"
+        ruten.driver = unittest.mock.Mock(current_url=fee.FEE_CENTER_URL)
+        ruten.driver.find_elements.return_value = [object()]
+        with unittest.mock.patch.multiple(
+            fee.Ruten, _restore_session_from_cookies=unittest.mock.DEFAULT,
+            _cookie_login_snapshot=unittest.mock.DEFAULT, go_to_fee_center=unittest.mock.DEFAULT,
+            _click=unittest.mock.Mock(side_effect=fee.TimeoutException()),
+        ):
+            text = self._run_capturing(ruten)
+        self.assertIn("PAYMENT_FAILURE stage=payfee exc=TimeoutException", text)
+        self.assertRegex(text, r'fee\.py(:|", line )\d+,? in payfee')
 
     def test_runtime_line_never_raises(self):
         self.assertTrue(fee._runtime_info_line(None).endswith("chrome=unknown"))
@@ -220,13 +249,53 @@ class NotifyOutcomeTests(unittest.TestCase):
 
     def test_new_failure_during_recovery_is_not_overwritten(self):
         self.call("failed")
+        other = threading.Thread(target=self.call, args=("failed",))
 
         def sender(text):
-            self.call("failed")
+            other.start()
+            time.sleep(0.5)
             return True
 
         self.call("paid", sender=sender)
+        other.join()
         self.assertTrue(self.failing())
+
+    def test_recovery_is_skipped_when_alert_lock_is_busy(self):
+        from scheduled_run import ProcessLock
+
+        self.call("failed")
+        self.sent.clear()
+        with ProcessLock(self.state_dir / "alert_state.lock"):
+            self.call("paid")
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.failing())
+
+    def test_failing_is_cleared_only_after_delivery(self):
+        self.call("failed")
+        during = []
+
+        def killed(text):
+            during.append(self.failing())
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.call("paid", sender=killed)
+        self.assertEqual(during, [True])
+        self.assertTrue(self.failing())
+
+    def test_lock_release_error_does_not_cancel_failure_send(self):
+        from scheduled_run import ProcessLock
+
+        real_exit = ProcessLock.__exit__
+
+        def broken_exit(lock, *args):
+            real_exit(lock, *args)
+            raise OSError("unlock failed")
+
+        with unittest.mock.patch.object(ProcessLock, "__exit__", broken_exit), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.call("failed")
+        self.assertEqual(len(self.sent), 1)
 
     def test_state_write_error_does_not_cancel_failure_send(self):
         with unittest.mock.patch("failure_alert._set_failing", side_effect=PermissionError("denied")):

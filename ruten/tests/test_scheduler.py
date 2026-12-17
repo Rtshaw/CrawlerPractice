@@ -380,6 +380,16 @@ class LoopSlotBusyTests(unittest.TestCase):
             )
         self.assertEqual(len(ran), 1)
 
+    def test_runtime_error_after_worker_lock_is_not_slot_busy(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                unittest.mock.patch("scheduled_run._run_scheduled", side_effect=RuntimeError("after claim")):
+            state = Path(temp) / "state"
+            with self.assertRaisesRegex(RuntimeError, "after claim"):
+                run_guarded(state_dir=state, now=self._at(2, 0, 5), runner=lambda: 0, raise_on_overlap=True)
+            self.assertEqual(len(list((state / "claims").rglob("*.claim"))), 1)
+            with ProcessLock(state / "worker.lock"):
+                pass
+
     def test_alert_runs_after_both_locks_are_released(self):
         seen = []
 
