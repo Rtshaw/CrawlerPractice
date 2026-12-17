@@ -12,6 +12,10 @@ $keys = "TG_BOT_TOKEN", "TG_CHAT_ID", "TG_THREAD_ID"
 if (-not (Test-Path -LiteralPath $SourceEnvFile -PathType Leaf)) { throw "Source env file does not exist." }
 if (Test-Path -LiteralPath $destination) { throw "Destination telegram.env already exists; refusing to overwrite." }
 
+$sid = $null
+try { $sid = [string](Get-LocalUser -Name $ServiceAccount -ErrorAction Stop).SID.Value } catch {}
+if ($sid -notmatch '^S-1-5-21-\d+-\d+-\d+-\d+$') { throw "Cannot resolve ServiceAccount '$ServiceAccount' to a local user SID." }
+
 $found = @{}
 foreach ($line in [System.IO.File]::ReadLines($SourceEnvFile)) {
     $line = $line.TrimStart([char]0xFEFF).Trim()
@@ -41,7 +45,7 @@ New-Item -ItemType Directory -Force -Path $SecretDir | Out-Null
 $stream = $null
 try {
     $stream = New-Object System.IO.FileStream($destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-    & icacls.exe $destination /inheritance:r /grant:r "${ServiceAccount}:R" "SYSTEM:F" "Administrators:F" | Out-Null
+    & icacls.exe $destination /inheritance:r /grant:r "*${sid}:R" "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Failed to apply ACL to telegram.env." }
     $content = ($keys | Where-Object { $found.ContainsKey($_) } | ForEach-Object { "$_=$($found[$_])" }) -join "`n"
     $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($content + "`n")

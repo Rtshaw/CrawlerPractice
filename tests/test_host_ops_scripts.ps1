@@ -24,7 +24,7 @@ try {
     Assert-True (-not (Get-ScheduledTask -TaskName "HostDiskMonitor-WhatIfTest" -ErrorAction SilentlyContinue)) "WhatIf registers nothing"
 
     $secretDir = Join-Path $scratch "secrets"
-    & (Join-Path $hostOps "setup_telegram_secret.ps1") -SecretDir $secretDir -WhatIf | Out-Null
+    & (Join-Path $hostOps "setup_telegram_secret.ps1") -SecretDir $secretDir -ServiceAccount ([Environment]::UserName) -WhatIf | Out-Null
     Assert-True (-not (Test-Path $secretDir)) "secret WhatIf creates nothing"
 
     New-Item -ItemType Directory -Force -Path $secretDir | Out-Null
@@ -33,7 +33,7 @@ try {
     & (Join-Path $hostOps "setup_telegram_secret.ps1") -SecretDir $secretDir | Out-Null
     Assert-True ([System.IO.File]::ReadAllText($existing) -eq "KEEP") "existing telegram.env is not overwritten"
     $import = Join-Path $hostOps "import_telegram_credentials.ps1"
-    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $identity = [Environment]::UserName
     $fakeValues = "FAKE-TOKEN-123", "FAKE-CHAT-456", "FAKE-THREAD-789", "FAKE-OTHER-000"
     function Invoke-Import {
         param([string]$Source, [string]$Dir, [switch]$WhatIfMode)
@@ -99,6 +99,49 @@ try {
     $optional = Invoke-Import $noThread $dirThree
     Assert-True ($optional.Failure -eq "" -and $optional.Output -match "TG_THREAD_ID: absent") "thread id optional"
     Assert-True ((Get-Content (Join-Path $dirThree "telegram.env")).Count -eq 2) "no thread line written"
+
+    & {
+        $calls = New-Object System.Collections.ArrayList
+        $mock = @{ Sid = "S-1-5-21-1-2-3-1001" }
+        function Get-LocalUser {
+            [CmdletBinding()]
+            param([string]$Name)
+            if (-not $mock.Sid) { throw "User $Name was not found." }
+            [pscustomobject]@{ Name = $Name; SID = [pscustomobject]@{ Value = $mock.Sid } }
+        }
+        function icacls.exe {
+            [void]$calls.Add($args -join " ")
+            $global:LASTEXITCODE = 0
+        }
+        $setup = Join-Path $hostOps "setup_telegram_secret.ps1"
+        $runners = @{
+            import = { param($dir) & $import -SourceEnvFile $source -SecretDir $dir -ServiceAccount "casey" *>&1 | Out-Null }
+            setup = { param($dir) & $setup -SecretDir $dir -ServiceAccount "casey" *>&1 | Out-Null }
+        }
+        foreach ($kind in "import", "setup") {
+            $calls.Clear()
+            $mock.Sid = "S-1-5-21-1-2-3-1001"
+            & $runners[$kind] (Join-Path $scratch "sid-$kind")
+            Assert-True ($calls.Count -gt 0) "$kind calls icacls"
+            foreach ($call in $calls) {
+                Assert-True ($call.Contains("*S-1-5-21-1-2-3-1001:")) "$kind grants the resolved user SID: $call"
+                Assert-True ($call.Contains("*S-1-5-18:")) "$kind grants SYSTEM by SID: $call"
+                Assert-True ($call.Contains("*S-1-5-32-544:")) "$kind grants Administrators by SID: $call"
+                Assert-True ($call -notmatch "(^|\s)(casey|SYSTEM|Administrators):") "$kind uses no bare account name: $call"
+                Assert-True ($call -notmatch "S-1-5-21-1-2-3:") "$kind never grants the machine SID: $call"
+            }
+            foreach ($bad in "", "S-1-5-21-1-2-3", "S-1-5-32-544") {
+                $calls.Clear()
+                $mock.Sid = $bad
+                $dir = Join-Path $scratch "bad-$kind"
+                $failure = ""
+                try { & $runners[$kind] $dir } catch { $failure = $_.Exception.Message }
+                Assert-True ($failure -match "local user SID") "$kind refuses SID '$bad': $failure"
+                Assert-True (-not (Test-Path $dir)) "$kind creates nothing for SID '$bad'"
+                Assert-True ($calls.Count -eq 0) "$kind runs no icacls for SID '$bad'"
+            }
+        }
+    }
     Write-Host "OK"
 } finally {
     if (Test-Path $scratch) {
