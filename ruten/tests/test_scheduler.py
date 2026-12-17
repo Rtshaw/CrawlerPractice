@@ -4,10 +4,22 @@ import os
 import datetime as dt
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from scheduled_run import ProcessLock, claim_slot, run_guarded, run_scheduled, select_due_slot
+from scheduled_run import ProcessLock, claim_slot, main, run_guarded, run_loop, run_scheduled, select_due_slot
+
+
+import scheduled_run
+
+REAL_ALERT = scheduled_run._alert
+
+
+def setUpModule():
+    patcher = unittest.mock.patch("scheduled_run._alert")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class SchedulerTests(unittest.TestCase):
@@ -141,6 +153,23 @@ class SchedulerTests(unittest.TestCase):
             self.assertIn("DRY_RUN_OK", logs[0].read_text(encoding="utf-8"))
 
 
+class AlertIsolationTests(unittest.TestCase):
+    def test_raising_notifier_does_not_change_exit_code(self):
+        with tempfile.TemporaryDirectory() as temp, unittest.mock.patch(
+            "scheduled_run._alert", REAL_ALERT
+        ), unittest.mock.patch(
+            "failure_alert.notify_outcome", side_effect=RuntimeError("boom")
+        ) as notify:
+            result = run_scheduled(
+                lambda: 1,
+                project_dir=Path(temp),
+                lock_path=Path(temp) / "state" / "payment.lock",
+                now=dt.datetime(2026, 8, 30, 2, 3, 4),
+            )
+        self.assertEqual(result, 1)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[0], "failed")
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -216,3 +245,174 @@ class ManualModeTests(unittest.TestCase):
             finally:
                 del os.environ["OTP_CONSUMER_TOKEN"]
             self.assertNotIn("s3cret-token", out)
+
+
+class LoopTests(unittest.TestCase):
+    TZ = ZoneInfo("Asia/Taipei")
+
+    def _drive(self, times, guarded):
+        """Run run_loop over a scripted clock; one sleep per timestamp, then stop."""
+        clock = iter(times)
+        state = {"now": None, "left": len(times) - 1}  # first timestamp is the startup banner
+
+        def now_fn():
+            state["now"] = next(clock)
+            return state["now"]
+
+        def sleep_fn(_):
+            state["left"] -= 1
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            run_loop(
+                Path("unused"),
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+                guarded=guarded,
+                should_stop=lambda: state["left"] <= 0,
+            )
+
+    def _at(self, h, m, s=0, day=25):
+        return dt.datetime(2026, 11, day, h, m, s, tzinfo=self.TZ)
+
+    def test_calls_guarded_once_per_slot_not_every_poll(self):
+        calls = []
+        self._drive(
+            [self._at(1, 0), self._at(2, 0, 5), self._at(2, 0, 35), self._at(2, 1, 5)],
+            lambda **kw: calls.append(kw["now"]) or 0,
+        )
+        self.assertEqual(len(calls), 1)
+
+    def test_not_due_never_calls_guarded(self):
+        calls = []
+        self._drive([self._at(12, 0), self._at(12, 0, 30), self._at(12, 1)], lambda **kw: calls.append(1) or 0)
+        self.assertEqual(calls, [])
+
+    def test_each_new_slot_gets_its_own_call(self):
+        calls = []
+        self._drive(
+            [self._at(1, 0), self._at(2, 0, 5), self._at(2, 14, 5), self._at(2, 14, 35)],
+            lambda **kw: calls.append(kw["now"]) or 0,
+        )
+        self.assertEqual(len(calls), 2)
+
+    def test_guarded_exception_does_not_stop_loop_or_retry_same_slot(self):
+        calls = []
+
+        def boom(**kw):
+            calls.append(1)
+            raise RuntimeError("boom")
+
+        self._drive([self._at(1, 0), self._at(2, 0, 5), self._at(2, 0, 35), self._at(2, 14, 5)], lambda **kw: boom(**kw))
+        self.assertEqual(len(calls), 2)  # 02:00 failed once (no retry), 02:14 still attempted
+
+    def test_real_guarded_second_poll_after_restart_is_blocked_by_claim(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp) / "state"
+            slot = self._at(2, 0)
+            self.assertTrue(claim_slot(state, slot))  # e.g. the pre-restart loop already paid this slot
+            ran = []
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = run_guarded(state_dir=state, now=self._at(2, 2), runner=lambda: ran.append(1) or 0)
+            self.assertEqual(code, 0)
+            self.assertEqual(ran, [])
+
+    def test_loop_flag_rejects_manual_and_dry_run(self):
+        for extra in ("--manual", "--dry-run"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                main(["--loop", extra])
+            self.assertEqual(ctx.exception.code, 2)
+
+
+class LoopSlotBusyTests(unittest.TestCase):
+    TZ = ZoneInfo("Asia/Taipei")
+
+    def _at(self, h, m, s=0):
+        return dt.datetime(2026, 11, 25, h, m, s, tzinfo=self.TZ)
+
+    def _loop(self, state, times, runner, lock_class=ProcessLock):
+        clock = iter(times)
+        left = {"n": len(times) - 1}
+
+        def guarded(**kw):
+            return run_guarded(runner=runner, **kw)
+
+        def sleep_fn(_):
+            left["n"] -= 1
+
+        with unittest.mock.patch("scheduled_run.ProcessLock", lock_class), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            run_loop(state, now_fn=lambda: next(clock), sleep_fn=sleep_fn, guarded=guarded,
+                     should_stop=lambda: left["n"] <= 0)
+        return out.getvalue()
+
+    def test_busy_worker_lock_is_rechecked_and_slot_paid_once(self):
+        class BusyOnce(ProcessLock):
+            busy = [True]
+
+            def __enter__(self):
+                if self.path.name == "worker.lock" and self.busy[0]:
+                    self.busy[0] = False
+                    raise RuntimeError("busy")
+                return super().__enter__()
+
+        ran = []
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp) / "state"
+            out = self._loop(
+                state,
+                [self._at(1, 0), self._at(2, 0, 5), self._at(2, 0, 35), self._at(2, 1, 5), self._at(2, 1, 35)],
+                lambda: ran.append(1) or 0,
+                BusyOnce,
+            )
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(len(list((state / "claims").rglob("*.claim"))), 1)
+            self.assertEqual(out.count("loop slot busy"), 1)
+            self.assertFalse(list((Path(temp) / "logs").rglob("*.log")) and "skipped_overlap" in "".join(
+                f.read_text(encoding="utf-8") for f in (Path(temp) / "logs").rglob("*.log")))
+
+    def test_failed_run_is_not_repeated_in_same_slot(self):
+        ran = []
+        with tempfile.TemporaryDirectory() as temp:
+            self._loop(
+                Path(temp) / "state",
+                [self._at(1, 0), self._at(2, 0, 5), self._at(2, 0, 35), self._at(2, 1, 5)],
+                lambda: ran.append(1) or 1,
+            )
+        self.assertEqual(len(ran), 1)
+
+    def test_runtime_error_after_worker_lock_is_not_slot_busy(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                unittest.mock.patch("scheduled_run._run_scheduled", side_effect=RuntimeError("after claim")):
+            state = Path(temp) / "state"
+            with self.assertRaisesRegex(RuntimeError, "after claim"):
+                run_guarded(state_dir=state, now=self._at(2, 0, 5), runner=lambda: 0, raise_on_overlap=True)
+            self.assertEqual(len(list((state / "claims").rglob("*.claim"))), 1)
+            with ProcessLock(state / "worker.lock"):
+                pass
+
+    def test_alert_runs_after_both_locks_are_released(self):
+        seen = []
+
+        def alert(status, log_path, mode, slot, state_dir):
+            for name in ("worker.lock", "payment.lock"):
+                with ProcessLock(state_dir / name):
+                    seen.append(name)
+
+        with tempfile.TemporaryDirectory() as temp, unittest.mock.patch("scheduled_run._alert", alert), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run_guarded(state_dir=Path(temp) / "state", now=self._at(2, 0, 5), runner=lambda: 0)
+        self.assertEqual(seen, ["worker.lock", "payment.lock"])
+
+
+class AlertBoundaryTests(unittest.TestCase):
+    def test_alert_survives_broken_stdout(self):
+        class Broken:
+            def write(self, _):
+                raise BrokenPipeError()
+
+            def flush(self):
+                raise BrokenPipeError()
+
+        with unittest.mock.patch("failure_alert.notify_outcome", side_effect=RuntimeError("x")), \
+                contextlib.redirect_stdout(Broken()):
+            REAL_ALERT("failed", Path("log"), "manual", None, Path("state"))

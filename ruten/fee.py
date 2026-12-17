@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -160,6 +161,86 @@ def _normalize_identifiers(values: Iterable[Any]) -> FrozenSet[str]:
     return frozenset(normalized)
 
 
+_URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)\b\s*[:=].*")
+_AUTH_LINE = re.compile(r"(?i)\bauthorization\b.*")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]+")
+_SECRET_KV = re.compile(
+    r"(?i)([\w-]*(?:cookie|token|session|secret|passw\w*|sid|apikey|api_key|auth)[\w-]*)"
+    r"(['\"]?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&}]+)"
+)
+_OTP_PATTERN = re.compile(r"(?i)(otp|code|驗證碼)([^\d\n]{0,20})\d{6,8}(?!\d)")
+_LONG_DIGITS = re.compile(r"(?:\d[ -]?){12,}")
+_MAX_MESSAGE = 200
+
+
+def sanitize_url(url: Any) -> str:
+    try:
+        parts = urlparse(str(url).strip())
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return "unknown"
+        return f"{parts.scheme}://{parts.hostname}{parts.path}"
+    except Exception:
+        return "unknown"
+
+
+def sanitize_text(text: str) -> str:
+    text = _URL_PATTERN.sub(lambda m: sanitize_url(m.group(0)).replace("unknown", "[URL]"), text)
+    text = _COOKIE_LINE.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
+    text = _AUTH_LINE.sub("authorization=[REDACTED]", text)
+    text = _BEARER.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
+    text = _SECRET_KV.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    text = _OTP_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    text = _LONG_DIGITS.sub("[REDACTED]", text)
+    return text[:_MAX_MESSAGE]
+
+
+_KNOWN_URL_PATHS = frozenset({"/", urlparse(FEE_CENTER_URL).path})
+
+
+def _diagnostic_url(url: Any) -> str:
+    base = sanitize_url(url)
+    if base == "unknown":
+        return base
+    parts = urlparse(base)
+    path = parts.path if parts.path in _KNOWN_URL_PATHS else ""
+    return f"{parts.scheme}://{parts.hostname}{path}"
+
+
+def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
+    try:
+        stage = getattr(ruten, "stage", None) or "browser_start"
+        try:
+            url = _diagnostic_url(ruten.driver.current_url) if ruten is not None else "unknown"
+        except Exception:
+            url = "unknown"
+        print(
+            f"PAYMENT_FAILURE stage={stage} exc={exc.__class__.__name__} url={url}",
+            file=sys.stderr,
+        )
+        frames = [
+            f"  {os.path.basename(frame.filename)}:{frame.lineno} in {frame.name}"
+            for frame in traceback.extract_tb(exc.__traceback__)
+        ]
+        print("\n".join(["Traceback (frames only):"] + frames + [exc.__class__.__name__]), file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _runtime_info_line(chrome_major: Optional[int]) -> str:
+    def version(module_name: str) -> str:
+        try:
+            return str(__import__(module_name).__version__)
+        except Exception:
+            return "unknown"
+
+    return (
+        f"[INFO] runtime python={platform.python_version()} selenium={version('selenium')} "
+        f"undetected_chromedriver={version('undetected_chromedriver')} "
+        f"chrome={chrome_major if chrome_major else 'unknown'}"
+    )
+
+
 class Ruten:
     def __init__(self, driver: Optional[WebDriver] = None) -> None:
         self.config = configparser.ConfigParser(interpolation=None)
@@ -188,6 +269,7 @@ class Ruten:
         self.otp_page_wait_seconds = self.config.getint("OTP", "page_wait_seconds", fallback=90)
         self.otp_result_wait_seconds = self.config.getint("OTP", "result_wait_seconds", fallback=90)
 
+        self.stage = "browser_start"
         self._owns_driver = driver is None
         if driver is None:
             self._cleanup_linux_processes()
@@ -254,6 +336,10 @@ class Ruten:
             chrome_options.add_argument("--start-minimized")
 
         major = self._detect_chrome_major_version()
+        try:
+            print(_runtime_info_line(major))
+        except Exception:
+            pass
         print(f"[INFO] 啟動 Chrome 中... headless={self.headless}, background={self.background}")
         driver = uc.Chrome(options=chrome_options, version_main=major) if major else uc.Chrome(options=chrome_options)
         if self.background and not self.headless:
@@ -758,6 +844,7 @@ class Ruten:
             print("[INFO] 目前沒有費用需要繳交")
             return "no_fee"
 
+        self.stage = "payment_form"
         self._wait_for_payment_form()
         self._click((By.XPATH, '//input[@id="accept"]'))
         fields = (
@@ -796,11 +883,13 @@ class Ruten:
             raise PaymentFlowError(
                 "付款前必須設定 OTP_SERVER_URL/OTP_CONSUMER_TOKEN 或 [OTP] 設定"
             )
+        self.stage = "otp_relay"
         otp_client = OTPRelayClient(self.otp_server_url, self.otp_consumer_token)
         # Use relay time rather than the browser/phone clocks. If relay is down,
         # abort before clicking the irreversible payment submit button.
         not_before = otp_client.get_server_time()
         self._click((By.XPATH, '//button[@class="rt-button rt-button-submit rt-button-large"]'))
+        self.stage = "complete_3ds"
         self.complete_3ds(not_before, client=otp_client)
         if getattr(self, "_unconfirmed", False):
             return "paid_unconfirmed"
@@ -810,10 +899,13 @@ class Ruten:
         self.driver.set_window_size(1200, 600)
         print(f"[INFO] config 路徑: {self.config_path}")
         print(f"[INFO] cookies 路徑: {self.cookies_path}")
+        self.stage = "restore_session"
         self._restore_session_from_cookies()
         print(f"[INFO] cookie 狀態: {self._cookie_login_snapshot()}")
+        self.stage = "go_to_fee_center"
         self.go_to_fee_center()
         print(f"[INFO] 目前頁面: {self.driver.current_url}")
+        self.stage = "payfee"
         result = self.payfee()
         print(f"[INFO] 繳費流程結束: {result}")
         return result
@@ -829,7 +921,8 @@ def run() -> int:
         return 0
     except Exception as exc:
         failed = True
-        print(f"[ERROR] 繳費流程失敗: {exc}", file=sys.stderr)
+        print(f"[ERROR] 繳費流程失敗: {exc.__class__.__name__}", file=sys.stderr)
+        _report_payment_failure(ruten, exc)
         return 1
     finally:
         if ruten is not None and not (failed and ruten.keep_browser_on_error):
