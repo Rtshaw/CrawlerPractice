@@ -232,6 +232,7 @@ def _run_scheduled(
         return (MANUAL_EXIT_CODES["skipped_overlap"] if mode == "manual" else 0), None
 
     result = 1
+    os.environ["RUTEN_DIAG_DIR"] = str(log_dir)
     try:
         with log_path.open("a", encoding="utf-8", buffering=1) as log_file:
             with contextlib.redirect_stdout(log_file), contextlib.redirect_stderr(log_file):
@@ -250,6 +251,7 @@ def _run_scheduled(
                     )
                     result = 1
     finally:
+        os.environ.pop("RUTEN_DIAG_DIR", None)
         process_lock.__exit__(None, None, None)
     status = _outcome(log_path, result)
     _report(status, log_path)

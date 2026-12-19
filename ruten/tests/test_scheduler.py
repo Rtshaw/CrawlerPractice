@@ -215,6 +215,14 @@ class ManualModeTests(unittest.TestCase):
             self.assertIn("status=no_fee", out)
             self.assertNotIn("status=paid", out)
 
+    def test_diag_dir_is_set_during_run_and_cleared_after(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as temp:
+            self._run(temp, lambda: seen.append(os.environ.get("RUTEN_DIAG_DIR")) or 0)
+            self.assertEqual(len(seen), 1)
+            self.assertTrue(Path(seen[0]).is_dir())
+        self.assertNotIn("RUTEN_DIAG_DIR", os.environ)
+
     def test_paid_and_failure_outcomes(self):
         with tempfile.TemporaryDirectory() as temp:
             code, out = self._run(temp, lambda: print("PAYMENT_OUTCOME=paid") or 0)

@@ -135,7 +135,8 @@ class PaymentFailureLineTests(unittest.TestCase):
         ruten.keep_browser_on_error = False
         ruten.config_path = ruten.cookies_path = "unused"
         ruten.driver = unittest.mock.Mock(current_url=fee.FEE_CENTER_URL)
-        ruten.driver.find_elements.return_value = [object()]
+        ruten.driver.find_elements.return_value = []
+        ruten._read_accumulated_fee = lambda: 20
         with unittest.mock.patch.multiple(
             fee.Ruten, _restore_session_from_cookies=unittest.mock.DEFAULT,
             _cookie_login_snapshot=unittest.mock.DEFAULT, go_to_fee_center=unittest.mock.DEFAULT,
@@ -144,6 +145,67 @@ class PaymentFailureLineTests(unittest.TestCase):
             text = self._run_capturing(ruten)
         self.assertIn("PAYMENT_FAILURE stage=payfee exc=TimeoutException", text)
         self.assertRegex(text, r'fee\.py(:|", line )\d+,? in payfee')
+
+    def _failure_stub(self, stage, button):
+        class Driver:
+            current_url = fee.FEE_CENTER_URL
+            shots = []
+
+            def find_elements(self, by, value):
+                return [button] if button else []
+
+            def save_screenshot(self, path):
+                self.shots.append(path)
+
+        driver = Driver()
+        driver.shots = []
+        stub = type("Stub", (), {"stage": stage, "driver": driver,
+                                 "fee_state": {"login": True, "fee": "20"}})()
+        return stub, driver
+
+    def test_fee_stage_failure_has_diag_line_and_screenshot_without_secrets(self):
+        button = type("B", (), {"is_displayed": lambda s: False, "is_enabled": lambda s: True})()
+        stub, driver = self._failure_stub("payfee", button)
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp, \
+                unittest.mock.patch.dict("os.environ", {"RUTEN_DIAG_DIR": temp}), \
+                contextlib.redirect_stderr(err):
+            fee._report_payment_failure(stub, fee.TimeoutException())
+        text = err.getvalue()
+        self.assertIn(
+            "PAYMENT_DIAG fee=20 login=True button_present=True "
+            "button_displayed=False button_enabled=True", text)
+        self.assertEqual(len(driver.shots), 1)
+        self.assertTrue(driver.shots[0].startswith(temp) and driver.shots[0].endswith(".png"))
+        for forbidden in ("cookie", "card", "otp"):
+            self.assertNotIn(forbidden, text.split("PAYMENT_DIAG", 1)[1].lower())
+
+    def test_payment_form_stage_failure_has_no_diag_or_screenshot(self):
+        for stage in ("payment_form", "otp_relay", "complete_3ds"):
+            with self.subTest(stage=stage):
+                stub, driver = self._failure_stub(stage, None)
+                err = io.StringIO()
+                with tempfile.TemporaryDirectory() as temp, \
+                        unittest.mock.patch.dict("os.environ", {"RUTEN_DIAG_DIR": temp}), \
+                        contextlib.redirect_stderr(err):
+                    fee._report_payment_failure(stub, RuntimeError("x"))
+                self.assertNotIn("PAYMENT_DIAG", err.getvalue())
+                self.assertEqual(driver.shots, [])
+
+    def test_screenshot_skipped_without_diag_dir_and_errors_swallowed(self):
+        stub, driver = self._failure_stub("payfee", None)
+        err = io.StringIO()
+        with unittest.mock.patch.dict("os.environ", {}, clear=False) as env, \
+                contextlib.redirect_stderr(err):
+            env.pop("RUTEN_DIAG_DIR", None)
+            fee._report_payment_failure(stub, RuntimeError("x"))
+        self.assertEqual(driver.shots, [])
+        self.assertIn("PAYMENT_DIAG fee=20 login=True button_present=False", err.getvalue())
+        driver.save_screenshot = lambda path: (_ for _ in ()).throw(OSError())
+        with tempfile.TemporaryDirectory() as temp, \
+                unittest.mock.patch.dict("os.environ", {"RUTEN_DIAG_DIR": temp}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            fee._report_payment_failure(stub, RuntimeError("x"))
 
     def test_runtime_line_never_raises(self):
         self.assertTrue(fee._runtime_info_line(None).endswith("chrome=unknown"))

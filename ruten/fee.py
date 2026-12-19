@@ -52,6 +52,9 @@ FEE_CENTER_URL = "https://point.ruten.com.tw/account/fee.php"
 PAYMENT_FORM_URL_PATH = "/account/paymybill.php"
 WAIT_TIMEOUT_SECONDS = 10
 WAIT_POLL_SECONDS = 0.5
+FEE_AMOUNT_PATTERN = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*元\s*$")
+CREDIT_CARD_BUTTON = (By.XPATH, '//button[@id="pay_credit_card"]')
+DIAGNOSTIC_SCREENSHOT_STAGES = frozenset({"go_to_fee_center", "payfee"})
 PAYMENT_FORM_WAIT_SECONDS = 30
 ACS_HOST = "acs.esunbank.com.tw"
 RUTEN_POINT_HOST = "point.ruten.com.tw"
@@ -207,6 +210,33 @@ def _diagnostic_url(url: Any) -> str:
     return f"{parts.scheme}://{parts.hostname}{path}"
 
 
+def _fee_diagnostic_line(ruten: "Ruten") -> str:
+    state = getattr(ruten, "fee_state", None) or {}
+    button = {"present": False, "displayed": False, "enabled": False}
+    try:
+        elements = ruten.driver.find_elements(*CREDIT_CARD_BUTTON)
+        if elements:
+            button = {
+                "present": True,
+                "displayed": bool(elements[0].is_displayed()),
+                "enabled": bool(elements[0].is_enabled()),
+            }
+    except Exception:
+        pass
+    return (
+        f"PAYMENT_DIAG fee={state.get('fee', 'unloaded')} login={state.get('login', 'unknown')} "
+        f"button_present={button['present']} button_displayed={button['displayed']} "
+        f"button_enabled={button['enabled']}"
+    )
+
+
+def _save_diagnostic_screenshot(ruten: "Ruten") -> None:
+    directory = os.environ.get("RUTEN_DIAG_DIR")
+    if not directory:
+        return
+    ruten.driver.save_screenshot(str(Path(directory) / f"payfail_{time.strftime('%H%M%S')}.png"))
+
+
 def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
     try:
         stage = getattr(ruten, "stage", None) or "browser_start"
@@ -223,6 +253,12 @@ def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> Non
             for frame in traceback.extract_tb(exc.__traceback__)
         ]
         print("\n".join(["Traceback (frames only):"] + frames + [exc.__class__.__name__]), file=sys.stderr)
+        if ruten is not None and stage in DIAGNOSTIC_SCREENSHOT_STAGES:
+            print(_fee_diagnostic_line(ruten), file=sys.stderr)
+            try:
+                _save_diagnostic_screenshot(ruten)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -832,17 +868,30 @@ class Ruten:
         names = {cookie.get("name") for cookie in self.driver.get_cookies()}
         return "login" in names and self.driver.current_url.startswith(FEE_CENTER_URL)
 
-    def payfee(self) -> str:
-        credit_card_button = (By.XPATH, '//button[@id="pay_credit_card"]')
+    def _read_accumulated_fee(self) -> Decimal:
+        logged_in = self._on_fee_center_logged_in()
+        self.fee_state = {"login": logged_in, "fee": "unloaded"}
+        if not logged_in:
+            raise PaymentFlowError("未登入或不在費用中心頁，無法確認是否有費用")
         try:
-            self._click(credit_card_button)
+            text = WebDriverWait(self.driver, WAIT_TIMEOUT_SECONDS, WAIT_POLL_SECONDS).until(
+                lambda driver: driver.find_element(By.ID, "unpaid_dollar").text.strip()
+            )
         except TimeoutException:
-            if self.driver.find_elements(*credit_card_button):
-                raise
-            if not self._on_fee_center_logged_in():
-                raise PaymentFlowError("未登入或不在費用中心頁，無法確認是否有費用")
-            print("[INFO] 目前沒有費用需要繳交")
+            raise PaymentFlowError("費用摘要尚未載入，無法確認是否有費用") from None
+        match = FEE_AMOUNT_PATTERN.match(text)
+        if not match:
+            self.fee_state["fee"] = "unparsed"
+            raise PaymentFlowError("無法解析累積費用金額")
+        amount = Decimal(match.group(1).replace(",", ""))
+        self.fee_state["fee"] = str(amount)
+        return amount
+
+    def payfee(self) -> str:
+        if self._read_accumulated_fee() == 0:
+            print("[INFO] 累積費用為 0 元，目前沒有費用需要繳交")
             return "no_fee"
+        self._click(CREDIT_CARD_BUTTON)
 
         self.stage = "payment_form"
         self._wait_for_payment_form()
