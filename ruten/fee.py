@@ -210,6 +210,20 @@ def _diagnostic_url(url: Any) -> str:
     return f"{parts.scheme}://{parts.hostname}{path}"
 
 
+def _is_fee_center_url(url: Any) -> bool:
+    try:
+        parts = urlparse(str(url).strip())
+        expected = urlparse(FEE_CENTER_URL)
+        return (
+            parts.scheme == expected.scheme
+            and parts.hostname == expected.hostname
+            and parts.port in (None, 443)
+            and parts.path == expected.path
+        )
+    except ValueError:
+        return False
+
+
 def _fee_diagnostic_line(ruten: "Ruten") -> str:
     state = getattr(ruten, "fee_state", None) or {}
     button = {"present": False, "displayed": False, "enabled": False}
@@ -234,9 +248,13 @@ def _save_diagnostic_screenshot(ruten: "Ruten") -> None:
     directory = os.environ.get("RUTEN_DIAG_DIR")
     if not directory:
         return
-    if sanitize_url(ruten.driver.current_url) != FEE_CENTER_URL:
+    if not _is_fee_center_url(ruten.driver.current_url):
         return
-    ruten.driver.save_screenshot(str(Path(directory) / f"payfail_{time.strftime('%H%M%S')}.png"))
+    try:
+        summary = ruten.driver.find_element(By.ID, "fee_content")
+    except NoSuchElementException:
+        return
+    summary.screenshot(str(Path(directory) / f"payfail_{time.strftime('%H%M%S')}.png"))
 
 
 def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
@@ -868,7 +886,7 @@ class Ruten:
 
     def _on_fee_center_logged_in(self) -> bool:
         names = {cookie.get("name") for cookie in self.driver.get_cookies()}
-        return "login" in names and self.driver.current_url.startswith(FEE_CENTER_URL)
+        return "login" in names and _is_fee_center_url(self.driver.current_url)
 
     def _read_accumulated_fee(self) -> Decimal:
         logged_in = self._on_fee_center_logged_in()

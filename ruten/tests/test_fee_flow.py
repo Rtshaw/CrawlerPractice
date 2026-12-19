@@ -517,6 +517,22 @@ class AccumulatedFeeTests(unittest.TestCase):
                     ruten.payfee()
                 self.assertEqual(clicks, [])
 
+    def test_fee_page_path_suffix_or_foreign_port_is_failure_even_with_zero_text(self):
+        for url in (
+            fee.FEE_CENTER_URL + "/other",
+            fee.FEE_CENTER_URL.replace(".tw/", ".tw:444/"),
+            "http://point.ruten.com.tw/account/fee.php",
+        ):
+            with self.subTest(url=url):
+                ruten = self.make_ruten(text="0 元", url=url)
+                with self.assertRaises(PaymentFlowError):
+                    ruten.payfee()
+
+    def test_fee_page_query_and_default_port_are_accepted(self):
+        for url in (fee.FEE_CENTER_URL + "?a=1#x", fee.FEE_CENTER_URL.replace(".tw/", ".tw:443/")):
+            with self.subTest(url=url):
+                self.assertEqual(self.make_ruten(text="0 元", url=url).payfee(), "no_fee")
+
     def test_login_lost_while_waiting_is_failure_not_no_fee(self):
         ruten = self.make_ruten(text="0 元")
         ruten.driver.on_read = lambda: ruten.driver.cookies.clear()
