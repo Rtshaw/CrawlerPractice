@@ -445,17 +445,24 @@ class FakeFeeDriver:
         self.cookies = [{"name": name} for name in cookies]
         self.button = button
         self.screenshots = []
+        self.on_read = None
 
     def get_cookies(self):
         return self.cookies
 
-    def find_element(self, by, value):
-        if value != "unpaid_dollar":
-            raise AssertionError(value)
-        return FakeElement(text=self.text)
-
     def find_elements(self, by, value):
         return [self.button] if self.button is not None and "pay_credit_card" in value else []
+
+    def find_element(self, by, value):
+        if "pay_credit_card" in value:
+            if self.button is None:
+                raise NoSuchElementException()
+            return self.button
+        if value != "unpaid_dollar":
+            raise AssertionError(value)
+        if self.on_read:
+            self.on_read()
+        return FakeElement(text=self.text)
 
     def save_screenshot(self, path):
         self.screenshots.append(path)
@@ -481,21 +488,42 @@ class AccumulatedFeeTests(unittest.TestCase):
         self.assertFalse(button.clicked)
         self.assertEqual(ruten.clicked, [])
 
-    def test_positive_fee_enters_payment_flow(self):
-        ruten = self.make_ruten(text="1,032 元")
-        self.assertEqual(ruten._read_accumulated_fee(), Decimal("1032"))
-        ruten.stage = None
+    def make_real_click_ruten(self, button, text="1,032 元"):
+        ruten = Ruten.__new__(Ruten)
+        ruten.driver = FakeFeeDriver(text=text, button=button)
         ruten._wait_for_payment_form = lambda: (_ for _ in ()).throw(RuntimeError("entered"))
+        return ruten
+
+    def test_positive_fee_with_clickable_button_clicks_once_and_enters_payment(self):
+        clicks = []
+        button = FakeElement(on_click=lambda: clicks.append(1))
+        ruten = self.make_real_click_ruten(button)
+        self.assertEqual(ruten._read_accumulated_fee(), Decimal("1032"))
         with self.assertRaisesRegex(RuntimeError, "entered"):
             ruten.payfee()
-        self.assertEqual(ruten.clicked, [fee.CREDIT_CARD_BUTTON])
+        self.assertEqual(clicks, [1])
         self.assertEqual(ruten.stage, "payment_form")
 
-    def test_positive_fee_with_unclickable_button_fails(self):
-        ruten = self.make_ruten(text="20 元", button=FakeElement(displayed=False))
-        ruten._click = lambda locator: (_ for _ in ()).throw(TimeoutException())
-        with self.assertRaises(TimeoutException):
+    @patch("fee.WAIT_POLL_SECONDS", 0.01)
+    @patch("fee.WAIT_TIMEOUT_SECONDS", 0.02)
+    def test_positive_fee_with_hidden_or_disabled_button_fails_without_click(self):
+        for button in (FakeElement(displayed=False), FakeElement(enabled=False), None):
+            with self.subTest(button=button):
+                clicks = []
+                if button is not None:
+                    button.on_click = lambda: clicks.append(1)
+                ruten = self.make_real_click_ruten(button, text="20 元")
+                with self.assertRaises(TimeoutException):
+                    ruten.payfee()
+                self.assertEqual(clicks, [])
+
+    def test_login_lost_while_waiting_is_failure_not_no_fee(self):
+        ruten = self.make_ruten(text="0 元")
+        ruten.driver.on_read = lambda: ruten.driver.cookies.clear()
+        with self.assertRaises(PaymentFlowError):
             ruten.payfee()
+        self.assertFalse(ruten.fee_state["login"])
+        self.assertEqual(ruten.clicked, [])
 
     @patch("fee.WAIT_POLL_SECONDS", 0.01)
     @patch("fee.WAIT_TIMEOUT_SECONDS", 0.02)
@@ -507,12 +535,17 @@ class AccumulatedFeeTests(unittest.TestCase):
         self.assertEqual(ruten.clicked, [])
 
     def test_unparsable_fee_is_failure(self):
-        for text in ("N/A", "-", "元", "12 dollars", "0 元 x"):
+        for text in ("N/A", "-", "元", "12 dollars", "0 元 x", "0, 元", "0,,0 元", "1,23 元", ",5 元", "1,2345 元"):
             with self.subTest(text=text):
                 ruten = self.make_ruten(text=text)
                 with self.assertRaises(PaymentFlowError):
                     ruten.payfee()
                 self.assertEqual(ruten.fee_state["fee"], "unparsed")
+
+    def test_grouped_and_decimal_amounts_parse(self):
+        for text, expected in (("1,234 元", "1234"), ("12,345,678 元", "12345678"), ("20.5 元", "20.5"), ("0.00 元", "0.00")):
+            with self.subTest(text=text):
+                self.assertEqual(self.make_ruten(text=text)._read_accumulated_fee(), Decimal(expected))
 
     def test_missing_fee_element_is_failure(self):
         ruten = self.make_ruten()

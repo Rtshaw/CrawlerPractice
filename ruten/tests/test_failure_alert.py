@@ -180,6 +180,17 @@ class PaymentFailureLineTests(unittest.TestCase):
         for forbidden in ("cookie", "card", "otp"):
             self.assertNotIn(forbidden, text.split("PAYMENT_DIAG", 1)[1].lower())
 
+    def test_screenshot_skipped_when_redirected_to_login_page(self):
+        stub, driver = self._failure_stub("payfee", None)
+        driver.current_url = "https://member.ruten.com.tw/user/login.htm?x=1"
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp, \
+                unittest.mock.patch.dict("os.environ", {"RUTEN_DIAG_DIR": temp}), \
+                contextlib.redirect_stderr(err):
+            fee._report_payment_failure(stub, RuntimeError("x"))
+        self.assertEqual(driver.shots, [])
+        self.assertIn("PAYMENT_DIAG", err.getvalue())
+
     def test_payment_form_stage_failure_has_no_diag_or_screenshot(self):
         for stage in ("payment_form", "otp_relay", "complete_3ds"):
             with self.subTest(stage=stage):

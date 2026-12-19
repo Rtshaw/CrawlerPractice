@@ -52,7 +52,7 @@ FEE_CENTER_URL = "https://point.ruten.com.tw/account/fee.php"
 PAYMENT_FORM_URL_PATH = "/account/paymybill.php"
 WAIT_TIMEOUT_SECONDS = 10
 WAIT_POLL_SECONDS = 0.5
-FEE_AMOUNT_PATTERN = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*元\s*$")
+FEE_AMOUNT_PATTERN = re.compile(r"^\s*(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s*元\s*$")
 CREDIT_CARD_BUTTON = (By.XPATH, '//button[@id="pay_credit_card"]')
 DIAGNOSTIC_SCREENSHOT_STAGES = frozenset({"go_to_fee_center", "payfee"})
 PAYMENT_FORM_WAIT_SECONDS = 30
@@ -233,6 +233,8 @@ def _fee_diagnostic_line(ruten: "Ruten") -> str:
 def _save_diagnostic_screenshot(ruten: "Ruten") -> None:
     directory = os.environ.get("RUTEN_DIAG_DIR")
     if not directory:
+        return
+    if sanitize_url(ruten.driver.current_url) != FEE_CENTER_URL:
         return
     ruten.driver.save_screenshot(str(Path(directory) / f"payfail_{time.strftime('%H%M%S')}.png"))
 
@@ -883,7 +885,10 @@ class Ruten:
         if not match:
             self.fee_state["fee"] = "unparsed"
             raise PaymentFlowError("無法解析累積費用金額")
-        amount = Decimal(match.group(1).replace(",", ""))
+        if not self._on_fee_center_logged_in():
+            self.fee_state["login"] = False
+            raise PaymentFlowError("讀取費用後登入狀態失效，無法確認是否有費用")
+        amount = Decimal((match.group(1) + (match.group(2) or "")).replace(",", ""))
         self.fee_state["fee"] = str(amount)
         return amount
 

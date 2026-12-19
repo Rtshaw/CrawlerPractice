@@ -223,6 +223,14 @@ class ManualModeTests(unittest.TestCase):
             self.assertTrue(Path(seen[0]).is_dir())
         self.assertNotIn("RUTEN_DIAG_DIR", os.environ)
 
+    def test_preexisting_diag_dir_is_restored_even_when_runner_raises(self):
+        def boom():
+            raise RuntimeError("x")
+        with tempfile.TemporaryDirectory() as temp, \
+                unittest.mock.patch.dict(os.environ, {"RUTEN_DIAG_DIR": "ORIGINAL"}):
+            self._run(temp, boom)
+            self.assertEqual(os.environ["RUTEN_DIAG_DIR"], "ORIGINAL")
+
     def test_paid_and_failure_outcomes(self):
         with tempfile.TemporaryDirectory() as temp:
             code, out = self._run(temp, lambda: print("PAYMENT_OUTCOME=paid") or 0)
