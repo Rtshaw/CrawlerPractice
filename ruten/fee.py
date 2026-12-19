@@ -52,6 +52,9 @@ FEE_CENTER_URL = "https://point.ruten.com.tw/account/fee.php"
 PAYMENT_FORM_URL_PATH = "/account/paymybill.php"
 WAIT_TIMEOUT_SECONDS = 10
 WAIT_POLL_SECONDS = 0.5
+FEE_AMOUNT_PATTERN = re.compile(r"^\s*(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s*元\s*$")
+CREDIT_CARD_BUTTON = (By.XPATH, '//button[@id="pay_credit_card"]')
+DIAGNOSTIC_SCREENSHOT_STAGES = frozenset({"go_to_fee_center", "payfee"})
 PAYMENT_FORM_WAIT_SECONDS = 30
 ACS_HOST = "acs.esunbank.com.tw"
 RUTEN_POINT_HOST = "point.ruten.com.tw"
@@ -207,6 +210,53 @@ def _diagnostic_url(url: Any) -> str:
     return f"{parts.scheme}://{parts.hostname}{path}"
 
 
+def _is_fee_center_url(url: Any) -> bool:
+    try:
+        parts = urlparse(str(url).strip())
+        expected = urlparse(FEE_CENTER_URL)
+        return (
+            parts.scheme == expected.scheme
+            and parts.hostname == expected.hostname
+            and parts.port in (None, 443)
+            and parts.path == expected.path
+        )
+    except ValueError:
+        return False
+
+
+def _fee_diagnostic_line(ruten: "Ruten") -> str:
+    state = getattr(ruten, "fee_state", None) or {}
+    button = {"present": False, "displayed": False, "enabled": False}
+    try:
+        elements = ruten.driver.find_elements(*CREDIT_CARD_BUTTON)
+        if elements:
+            button = {
+                "present": True,
+                "displayed": bool(elements[0].is_displayed()),
+                "enabled": bool(elements[0].is_enabled()),
+            }
+    except Exception:
+        pass
+    return (
+        f"PAYMENT_DIAG fee={state.get('fee', 'unloaded')} login={state.get('login', 'unknown')} "
+        f"button_present={button['present']} button_displayed={button['displayed']} "
+        f"button_enabled={button['enabled']}"
+    )
+
+
+def _save_diagnostic_screenshot(ruten: "Ruten") -> None:
+    directory = os.environ.get("RUTEN_DIAG_DIR")
+    if not directory:
+        return
+    if not _is_fee_center_url(ruten.driver.current_url):
+        return
+    try:
+        summary = ruten.driver.find_element(By.ID, "fee_content")
+    except NoSuchElementException:
+        return
+    summary.screenshot(str(Path(directory) / f"payfail_{time.strftime('%H%M%S')}.png"))
+
+
 def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> None:
     try:
         stage = getattr(ruten, "stage", None) or "browser_start"
@@ -223,6 +273,12 @@ def _report_payment_failure(ruten: Optional["Ruten"], exc: BaseException) -> Non
             for frame in traceback.extract_tb(exc.__traceback__)
         ]
         print("\n".join(["Traceback (frames only):"] + frames + [exc.__class__.__name__]), file=sys.stderr)
+        if ruten is not None and stage in DIAGNOSTIC_SCREENSHOT_STAGES:
+            print(_fee_diagnostic_line(ruten), file=sys.stderr)
+            try:
+                _save_diagnostic_screenshot(ruten)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -830,19 +886,35 @@ class Ruten:
 
     def _on_fee_center_logged_in(self) -> bool:
         names = {cookie.get("name") for cookie in self.driver.get_cookies()}
-        return "login" in names and self.driver.current_url.startswith(FEE_CENTER_URL)
+        return "login" in names and _is_fee_center_url(self.driver.current_url)
+
+    def _read_accumulated_fee(self) -> Decimal:
+        logged_in = self._on_fee_center_logged_in()
+        self.fee_state = {"login": logged_in, "fee": "unloaded"}
+        if not logged_in:
+            raise PaymentFlowError("未登入或不在費用中心頁，無法確認是否有費用")
+        try:
+            text = WebDriverWait(self.driver, WAIT_TIMEOUT_SECONDS, WAIT_POLL_SECONDS).until(
+                lambda driver: driver.find_element(By.ID, "unpaid_dollar").text.strip()
+            )
+        except TimeoutException:
+            raise PaymentFlowError("費用摘要尚未載入，無法確認是否有費用") from None
+        match = FEE_AMOUNT_PATTERN.match(text)
+        if not match:
+            self.fee_state["fee"] = "unparsed"
+            raise PaymentFlowError("無法解析累積費用金額")
+        if not self._on_fee_center_logged_in():
+            self.fee_state["login"] = False
+            raise PaymentFlowError("讀取費用後登入狀態失效，無法確認是否有費用")
+        amount = Decimal((match.group(1) + (match.group(2) or "")).replace(",", ""))
+        self.fee_state["fee"] = str(amount)
+        return amount
 
     def payfee(self) -> str:
-        credit_card_button = (By.XPATH, '//button[@id="pay_credit_card"]')
-        try:
-            self._click(credit_card_button)
-        except TimeoutException:
-            if self.driver.find_elements(*credit_card_button):
-                raise
-            if not self._on_fee_center_logged_in():
-                raise PaymentFlowError("未登入或不在費用中心頁，無法確認是否有費用")
-            print("[INFO] 目前沒有費用需要繳交")
+        if self._read_accumulated_fee() == 0:
+            print("[INFO] 累積費用為 0 元，目前沒有費用需要繳交")
             return "no_fee"
+        self._click(CREDIT_CARD_BUTTON)
 
         self.stage = "payment_form"
         self._wait_for_payment_form()
